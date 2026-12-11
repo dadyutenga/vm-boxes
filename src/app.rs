@@ -1,10 +1,10 @@
 use crate::agents::{self, AgentInstallStatus, CodingAgentEntry};
 use crate::backend::{self, HubScriptTarget, VmRuntimeTracker};
 use crate::models::{
-    AgentActivityEvent, ContainerItem, DisplaySizing, GuestOs, HostCapabilities, HostScriptsPolicy,
-    HubColor, HubScript, LibraryStore, MainSection, PortForward, RemoteComputer,
-    RemoteConnectionState, RemoteTransport, ScriptLanguage, ScriptRun, ScriptRunStatus,
-    SharedFolder, VmConfig, VmPhase, VmSnapshot, GALLERY_IMAGES,
+    AgentActivityEvent, ContainerEnginePreference, ContainerItem, DisplaySizing, GuestOs,
+    HostCapabilities, HostScriptsPolicy, HubColor, HubScript, LibraryStore, MainSection,
+    PortForward, RemoteComputer, RemoteConnectionState, RemoteTransport, ScriptLanguage,
+    ScriptRun, ScriptRunStatus, SharedFolder, VmConfig, VmPhase, VmSnapshot, GALLERY_IMAGES,
 };
 use crate::theme::{self, Palette, PaneTint};
 use chrono::Utc;
@@ -382,6 +382,8 @@ pub struct VmStudioApp {
     gallery_search: String,
     gallery_host_port: String,
     gallery_container_port: String,
+    container_creating: Option<String>,
+    container_create_error: Option<String>,
 
     // Settings inline inputs
     new_location_input: String,
@@ -403,6 +405,8 @@ pub struct VmStudioApp {
     containers_error: Option<String>,
     selected_container_id: Option<String>,
     container_logs_text: String,
+    container_logs_in_flight: bool,
+    last_container_logs_refresh: Instant,
     last_containers_refresh: Instant,
 
     // Hub section
@@ -483,7 +487,7 @@ impl VmStudioApp {
             section,
             selected_vm_id,
             open_console_vm_id: None,
-            console_cmd_input: "uname -a && uptime".to_string(),
+            console_cmd_input: String::new(),
             console_cmd_output: String::new(),
             console_type_input: String::new(),
             vm_screen_texture: None,
@@ -505,6 +509,8 @@ impl VmStudioApp {
             gallery_search: String::new(),
             gallery_host_port: String::new(),
             gallery_container_port: String::new(),
+            container_creating: None,
+            container_create_error: None,
             new_location_input: String::new(),
             new_folder_name: String::new(),
             new_folder_path: String::new(),
@@ -520,6 +526,8 @@ impl VmStudioApp {
             containers_error: None,
             selected_container_id: None,
             container_logs_text: String::new(),
+            container_logs_in_flight: false,
+            last_container_logs_refresh: Instant::now() - Duration::from_secs(30),
             last_containers_refresh: Instant::now() - Duration::from_secs(30),
             hub_sidebar_open: true,
             hub_editing: false,
@@ -865,23 +873,31 @@ impl VmStudioApp {
                 }
                 BgEvent::ContainerRunDone { image, result } => {
                     self.busy_status = None;
+                    self.container_creating = None;
                     match result {
                         Ok(_) => {
+                            self.container_create_error = None;
                             self.set_toast(format!("Started container from {}.", image), false);
                             self.show_container_gallery = false;
                             self.refresh_containers(ctx);
                         }
-                        Err(e) => self.set_toast(e, true),
+                        Err(e) => {
+                            self.container_create_error = Some(e.clone());
+                            self.set_toast(e, true);
+                        }
                     }
                 }
                 BgEvent::ContainerLogsLoaded {
                     container_id,
                     result,
                 } => {
+                    self.container_logs_in_flight = false;
                     if self.selected_container_id.as_deref() == Some(container_id.as_str()) {
                         match result {
                             Ok(txt) => self.container_logs_text = txt,
-                            Err(e) => self.container_logs_text = format!("Error loading logs: {}", e),
+                            Err(e) => {
+                                self.container_logs_text = format!("Error loading logs: {}", e)
+                            }
                         }
                     }
                 }
@@ -1020,16 +1036,23 @@ impl VmStudioApp {
         self.last_containers_refresh = Instant::now();
         self.containers_refresh_in_flight = true;
         let caps = self.caps.clone();
+        let pref = self.store.containers.engine;
         self.spawn_bg(ctx, move |tx| {
-            let result = backend::list_containers(&caps);
+            let result = backend::list_containers(&caps, pref);
             let _ = tx.send(BgEvent::ContainersListed { result });
         });
     }
 
     fn fetch_container_logs(&mut self, ctx: &egui::Context, container_id: String) {
+        if self.container_logs_in_flight {
+            return;
+        }
+        self.container_logs_in_flight = true;
+        self.last_container_logs_refresh = Instant::now();
         let caps = self.caps.clone();
+        let pref = self.store.containers.engine;
         self.spawn_bg(ctx, move |tx| {
-            let result = backend::container_logs(&caps, &container_id);
+            let result = backend::container_logs(&caps, pref, &container_id);
             let _ = tx.send(BgEvent::ContainerLogsLoaded {
                 container_id,
                 result,
@@ -1575,10 +1598,10 @@ impl VmStudioApp {
     fn create_default_script(&mut self) {
         let script = HubScript {
             id: format!("script-{}", &Uuid::new_v4().to_string()[..6]),
-            name: "Untitled Script".to_string(),
+            name: "New Script".to_string(),
             language: ScriptLanguage::Shell,
             color: HubColor::Blue,
-            body: "#!/usr/bin/env bash\necho \"Hello from Hub\"\n".to_string(),
+            body: "#!/usr/bin/env bash\n".to_string(),
             run_on_this_pc: true,
             target_vm_ids: vec![],
             clone_each_run: false,
@@ -1852,210 +1875,425 @@ impl VmStudioApp {
                                     se: if idx + 1 == vm_ids.len() { 11 } else { 0 },
                                 };
 
-                                let row_frame = egui::Frame::NONE
-                                    .fill(row_bg)
-                                    .corner_radius(row_corners)
-                                    .inner_margin(Margin::symmetric(14, 12))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.push_id(&vm.id, |ui| {
+                                    egui::Frame::NONE
+                                        .fill(row_bg)
+                                        .corner_radius(row_corners)
+                                        .inner_margin(Margin::symmetric(14, 12))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 12.0;
 
-                                            theme::draw_vm_symbol(ui, vm.guest, phase, p.card_bg);
-
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 2.0;
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&vm.name)
-                                                            .size(14.5)
-                                                            .strong()
-                                                            .color(p.fg),
-                                                    );
-                                                    if vm.agent_control_enabled {
-                                                        theme::pill_badge(
-                                                            ui,
-                                                            "Agent Control",
-                                                            Color32::from_rgb(0xe8, 0xc8, 0xff),
-                                                            Color32::from_rgba_unmultiplied(
-                                                                0xaf, 0x52, 0xde, 68,
-                                                            ),
+                                                // Clickable VM info area (does NOT cover action buttons)
+                                                let info_resp = ui
+                                                    .horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                                        theme::draw_vm_symbol(
+                                                            ui, vm.guest, phase, p.card_bg,
                                                         );
-                                                    }
-                                                });
-                                                ui.label(
-                                                    egui::RichText::new(vm.summary_detail(phase))
-                                                        .size(12.0)
-                                                        .color(p.fg_secondary),
-                                                );
-                                            });
 
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(&vm.name)
+                                                                        .size(14.5)
+                                                                        .strong()
+                                                                        .color(p.fg),
+                                                                );
+                                                                if vm.agent_control_enabled {
+                                                                    theme::pill_badge(
+                                                                        ui,
+                                                                        "Agent Control",
+                                                                        Color32::from_rgb(
+                                                                            0xe8, 0xc8, 0xff,
+                                                                        ),
+                                                                        Color32::from_rgba_unmultiplied(
+                                                                            0xaf, 0x52, 0xde, 68,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            });
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    vm.summary_detail(phase),
+                                                                )
+                                                                .size(12.0)
+                                                                .color(p.fg_secondary),
+                                                            );
+                                                        });
+                                                    })
+                                                    .response
+                                                    .interact(egui::Sense::click());
 
-                                                    ui.menu_button(
-                                                        egui::RichText::new("•••").size(13.0),
-                                                        |ui| {
-                                                            ui.set_min_width(185.0);
-                                                            if !phase.is_active() {
-                                                                if ui.button("Start").clicked() {
-                                                                    action_start =
-                                                                        Some((vm.id.clone(), false));
-                                                                    ui.close_menu();
-                                                                }
+                                                if info_resp.clicked() {
+                                                    self.selected_vm_id = Some(vm.id.clone());
+                                                }
+                                                if info_resp.double_clicked() {
+                                                    self.selected_vm_id = Some(vm.id.clone());
+                                                    action_open = Some(vm.id.clone());
+                                                }
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                                                        let popup_id = ui.make_persistent_id((
+                                                            "vm_row_menu",
+                                                            &vm.id,
+                                                        ));
+                                                        let menu_btn = ui
+                                                            .button(
+                                                                egui::RichText::new("•••")
+                                                                    .size(13.0),
+                                                            )
+                                                            .on_hover_text("More actions");
+                                                        if menu_btn.clicked() {
+                                                            ui.memory_mut(|m| {
+                                                                m.toggle_popup(popup_id)
+                                                            });
+                                                        }
+
+                                                        egui::popup_below_widget(
+                                                            ui,
+                                                            popup_id,
+                                                            &menu_btn,
+                                                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                                                            |ui| {
+                                                                ui.set_min_width(175.0);
                                                                 if ui
-                                                                    .button("Start in Background")
-                                                                    .clicked()
-                                                                {
-                                                                    action_start =
-                                                                        Some((vm.id.clone(), true));
-                                                                    ui.close_menu();
-                                                                }
-                                                            } else {
-                                                                if ui
-                                                                    .button("Open Window")
-                                                                    .clicked()
-                                                                {
-                                                                    action_open =
-                                                                        Some(vm.id.clone());
-                                                                    ui.close_menu();
-                                                                }
-                                                                if phase == VmPhase::Paused {
-                                                                    if ui.button("Resume").clicked()
-                                                                    {
-                                                                        action_resume =
-                                                                            Some(vm.id.clone());
-                                                                        ui.close_menu();
-                                                                    }
-                                                                } else if ui
-                                                                    .button("Pause")
-                                                                    .clicked()
-                                                                {
-                                                                    action_pause =
-                                                                        Some(vm.id.clone());
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("Suspend").clicked() {
-                                                                    action_suspend =
-                                                                        Some(vm.id.clone());
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("Restart").clicked() {
-                                                                    action_reset =
-                                                                        Some(vm.id.clone());
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("Shut Down").clicked()
-                                                                {
-                                                                    action_stop =
-                                                                        Some((vm.id.clone(), false));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if ui.button("Force Stop").clicked()
-                                                                {
-                                                                    action_stop =
-                                                                        Some((vm.id.clone(), true));
-                                                                    ui.close_menu();
-                                                                }
-                                                            }
-                                                            ui.separator();
-                                                            if ui.button("Settings…").clicked() {
-                                                                action_settings = Some((
-                                                                    vm.id.clone(),
-                                                                    VmSettingsPane::General,
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui
-                                                                .button("Manage Snapshots…")
-                                                                .clicked()
-                                                            {
-                                                                action_settings = Some((
-                                                                    vm.id.clone(),
-                                                                    VmSettingsPane::Snapshots,
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui
-                                                                .button("Take Snapshot…")
-                                                                .clicked()
-                                                            {
-                                                                action_snapshot =
-                                                                    Some(vm.id.clone());
-                                                                ui.close_menu();
-                                                            }
-                                                            let ac_label = if vm.agent_control_enabled
-                                                            {
-                                                                "Disable Agent Control"
-                                                            } else {
-                                                                "Allow Agent Control"
-                                                            };
-                                                            if ui.button(ac_label).clicked() {
-                                                                action_toggle_agent =
-                                                                    Some(vm.id.clone());
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui.button("Clone").clicked() {
-                                                                action_clone = Some(vm.id.clone());
-                                                                ui.close_menu();
-                                                            }
-                                                            ui.separator();
-                                                            if ui
-                                                                .button(
-                                                                    egui::RichText::new(
-                                                                        "Move to Trash",
+                                                                    .add_enabled(
+                                                                        !phase.is_active(),
+                                                                        egui::Button::new("Start")
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
                                                                     )
-                                                                    .color(p.red),
+                                                                    .clicked()
+                                                                {
+                                                                    action_start = Some((
+                                                                        vm.id.clone(),
+                                                                        false,
+                                                                    ));
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                if !phase.is_active()
+                                                                    && ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                "Start in Background",
+                                                                            )
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                        )
+                                                                        .clicked()
+                                                                {
+                                                                    action_start = Some((
+                                                                        vm.id.clone(),
+                                                                        true,
+                                                                    ));
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                if ui
+                                                                    .add_enabled(
+                                                                        phase.is_active(),
+                                                                        egui::Button::new("Stop")
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    action_stop = Some((
+                                                                        vm.id.clone(),
+                                                                        false,
+                                                                    ));
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                if phase.is_active() {
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                "Force Stop",
+                                                                            )
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        action_stop = Some((
+                                                                            vm.id.clone(),
+                                                                            true,
+                                                                        ));
+                                                                        ui.memory_mut(|m| {
+                                                                            m.close_popup()
+                                                                        });
+                                                                    }
+                                                                    ui.separator();
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                "Open Window",
+                                                                            )
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        action_open =
+                                                                            Some(vm.id.clone());
+                                                                        ui.memory_mut(|m| {
+                                                                            m.close_popup()
+                                                                        });
+                                                                    }
+                                                                    if phase == VmPhase::Paused {
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    "Resume",
+                                                                                )
+                                                                                .frame(false)
+                                                                                .min_size(Vec2::new(
+                                                                                    165.0, 24.0,
+                                                                                )),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            action_resume = Some(
+                                                                                vm.id.clone(),
+                                                                            );
+                                                                            ui.memory_mut(|m| {
+                                                                                m.close_popup()
+                                                                            });
+                                                                        }
+                                                                    } else if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                "Pause",
+                                                                            )
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        action_pause =
+                                                                            Some(vm.id.clone());
+                                                                        ui.memory_mut(|m| {
+                                                                            m.close_popup()
+                                                                        });
+                                                                    }
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                "Suspend",
+                                                                            )
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        action_suspend =
+                                                                            Some(vm.id.clone());
+                                                                        ui.memory_mut(|m| {
+                                                                            m.close_popup()
+                                                                        });
+                                                                    }
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                "Restart",
+                                                                            )
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        action_reset =
+                                                                            Some(vm.id.clone());
+                                                                        ui.memory_mut(|m| {
+                                                                            m.close_popup()
+                                                                        });
+                                                                    }
+                                                                }
+                                                                ui.separator();
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            "Settings…",
+                                                                        )
+                                                                        .frame(false)
+                                                                        .min_size(Vec2::new(
+                                                                            165.0, 24.0,
+                                                                        )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    action_settings = Some((
+                                                                        vm.id.clone(),
+                                                                        VmSettingsPane::General,
+                                                                    ));
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            "Manage Snapshots…",
+                                                                        )
+                                                                        .frame(false)
+                                                                        .min_size(Vec2::new(
+                                                                            165.0, 24.0,
+                                                                        )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    action_settings = Some((
+                                                                        vm.id.clone(),
+                                                                        VmSettingsPane::Snapshots,
+                                                                    ));
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            "Take Snapshot…",
+                                                                        )
+                                                                        .frame(false)
+                                                                        .min_size(Vec2::new(
+                                                                            165.0, 24.0,
+                                                                        )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    action_snapshot =
+                                                                        Some(vm.id.clone());
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                let ac_label = if vm
+                                                                    .agent_control_enabled
+                                                                {
+                                                                    "Disable Agent Control"
+                                                                } else {
+                                                                    "Allow Agent Control"
+                                                                };
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(ac_label)
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    action_toggle_agent =
+                                                                        Some(vm.id.clone());
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new("Clone")
+                                                                            .frame(false)
+                                                                            .min_size(Vec2::new(
+                                                                                165.0, 24.0,
+                                                                            )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    action_clone =
+                                                                        Some(vm.id.clone());
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                                ui.separator();
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            egui::RichText::new(
+                                                                                "Delete",
+                                                                            )
+                                                                            .color(p.red),
+                                                                        )
+                                                                        .frame(false)
+                                                                        .min_size(Vec2::new(
+                                                                            165.0, 24.0,
+                                                                        )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    action_delete =
+                                                                        Some(vm.id.clone());
+                                                                    ui.memory_mut(|m| {
+                                                                        m.close_popup()
+                                                                    });
+                                                                }
+                                                            },
+                                                        );
+
+                                                        if ui.button("Settings").clicked() {
+                                                            action_settings = Some((
+                                                                vm.id.clone(),
+                                                                VmSettingsPane::General,
+                                                            ));
+                                                        }
+
+                                                        if phase.is_active() {
+                                                            if ui.button("Stop").clicked() {
+                                                                action_stop =
+                                                                    Some((vm.id.clone(), false));
+                                                            }
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(
+                                                                        egui::RichText::new("Open")
+                                                                            .color(Color32::WHITE),
+                                                                    )
+                                                                    .fill(p.accent),
                                                                 )
                                                                 .clicked()
                                                             {
-                                                                action_delete = Some(vm.id.clone());
-                                                                ui.close_menu();
+                                                                action_open = Some(vm.id.clone());
                                                             }
-                                                        },
-                                                    );
-
-                                                    if ui.button("Settings").clicked() {
-                                                        action_settings = Some((
-                                                            vm.id.clone(),
-                                                            VmSettingsPane::General,
-                                                        ));
-                                                    }
-
-                                                    if phase.is_active() {
-                                                        if ui.button("Stop").clicked() {
-                                                            action_stop =
+                                                        } else if ui.button("Start").clicked() {
+                                                            action_start =
                                                                 Some((vm.id.clone(), false));
                                                         }
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    egui::RichText::new("Open")
-                                                                        .color(Color32::WHITE),
-                                                                )
-                                                                .fill(p.accent),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            action_open = Some(vm.id.clone());
-                                                        }
-                                                    } else if ui.button("Start").clicked() {
-                                                        action_start = Some((vm.id.clone(), false));
-                                                    }
-                                                },
-                                            );
+                                                    },
+                                                );
+                                            });
                                         });
-                                    });
-
-                                let resp = row_frame.response.interact(egui::Sense::click());
-                                if resp.clicked() {
-                                    self.selected_vm_id = Some(vm.id.clone());
-                                }
-                                if resp.double_clicked() {
-                                    self.selected_vm_id = Some(vm.id.clone());
-                                    action_open = Some(vm.id.clone());
-                                }
+                                });
                             }
                         });
 
@@ -2574,7 +2812,7 @@ impl VmStudioApp {
                                     .color(p.fg_secondary),
                             );
                             let type_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.console_type_input)
+                                theme::text_input(&mut self.console_type_input)
                                     .hint_text("Type directly into VM keyboard + Enter")
                                     .desired_width(240.0)
                                     .font(egui::TextStyle::Monospace),
@@ -2599,7 +2837,8 @@ impl VmStudioApp {
                                     .color(p.fg_secondary),
                             );
                             let exec_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.console_cmd_input)
+                                theme::text_input(&mut self.console_cmd_input)
+                                    .hint_text("Enter command to run in VM…")
                                     .desired_width((ui.available_width() - 70.0).max(120.0))
                                     .font(egui::TextStyle::Monospace),
                             );
@@ -2754,10 +2993,10 @@ impl VmStudioApp {
                                             let cmd_buf = self
                                                 .remote_cmd_inputs
                                                 .entry(comp.id.clone())
-                                                .or_insert_with(|| "uname -a && uptime".to_string());
+                                                .or_default();
                                             ui.horizontal(|ui| {
                                                 let resp = ui.add(
-                                                    egui::TextEdit::singleline(cmd_buf)
+                                                    theme::text_input(cmd_buf)
                                                         .hint_text("SSH command to run…")
                                                         .desired_width(
                                                             (ui.available_width() - 68.0)
@@ -2868,11 +3107,21 @@ impl VmStudioApp {
 
         let avail_h = ui.available_height();
         let sidebar_w = if self.containers_sidebar_open {
-            310.0
+            (ui.available_width() * 0.36).clamp(320.0, 440.0)
         } else {
             0.0
         };
         let main_w = (ui.available_width() - sidebar_w).max(320.0);
+
+        // Always-on real-time background log polling for the selected container
+        if self.containers_sidebar_open
+            && !self.container_logs_in_flight
+            && self.last_container_logs_refresh.elapsed() >= Duration::from_secs(1)
+        {
+            if let Some(sel_id) = self.selected_container_id.clone() {
+                self.fetch_container_logs(ctx, sel_id);
+            }
+        }
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -2881,38 +3130,103 @@ impl VmStudioApp {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     egui::Frame::NONE
-                        .inner_margin(Margin::same(14))
+                        .inner_margin(Margin::same(16))
                         .show(ui, |ui| {
-                            ui.set_width((main_w - 28.0).max(260.0));
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            ui.set_width((main_w - 32.0).max(260.0));
                             ui.horizontal(|ui| {
-                                let engine_label = backend::container_engine_bin(&self.caps)
-                                    .map(|(n, _)| {
-                                        format!(
-                                            "Engine: {} · Limit: {} CPU, {} GB RAM",
-                                            n,
-                                            self.store.containers.cpu_limit,
-                                            self.store.containers.memory_limit_gb
-                                        )
-                                    })
-                                    .unwrap_or_else(|| "No docker/podman found".into());
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let active_engine = backend::container_engine_bin_for(
+                                    &self.caps,
+                                    self.store.containers.engine,
+                                )
+                                .map(|(n, _)| n);
+
+                                let mut switch_engine: Option<ContainerEnginePreference> = None;
                                 ui.label(
-                                    egui::RichText::new(engine_label)
-                                        .size(12.0)
+                                    egui::RichText::new("Engine:")
+                                        .size(12.5)
                                         .color(p.fg_secondary),
                                 );
+                                if self.caps.docker_path.is_some() {
+                                    let is_docker = active_engine == Some("docker");
+                                    if ui
+                                        .selectable_label(is_docker, "Docker")
+                                        .clicked()
+                                        && !is_docker
+                                    {
+                                        switch_engine = Some(ContainerEnginePreference::Docker);
+                                    }
+                                }
+                                if self.caps.podman_path.is_some() {
+                                    let is_podman = active_engine == Some("podman");
+                                    if ui
+                                        .selectable_label(is_podman, "Podman")
+                                        .clicked()
+                                        && !is_podman
+                                    {
+                                        switch_engine = Some(ContainerEnginePreference::Podman);
+                                    }
+                                }
+                                if active_engine.is_none() {
+                                    ui.label(
+                                        egui::RichText::new("No docker/podman found")
+                                            .size(12.5)
+                                            .color(p.orange),
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "· Limit: {} CPU, {} GB RAM",
+                                            self.store.containers.cpu_limit,
+                                            self.store.containers.memory_limit_gb
+                                        ))
+                                        .size(12.0)
+                                        .color(p.fg_secondary),
+                                    );
+                                }
+
+                                if let Some(new_pref) = switch_engine {
+                                    self.store.containers.engine = new_pref;
+                                    self.persist();
+                                    self.containers.clear();
+                                    self.selected_container_id = None;
+                                    self.container_logs_text.clear();
+                                    self.containers_error = None;
+                                    self.containers_refresh_in_flight = false;
+                                    self.refresh_containers(ctx);
+                                }
+
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button("New Container…").clicked() {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("+ New Container")
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(p.accent)
+                                                .min_size(Vec2::new(118.0, 30.0)),
+                                            )
+                                            .clicked()
+                                        {
                                             self.show_container_gallery = true;
                                         }
-                                        if ui.button("Refresh").clicked() {
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Refresh")
+                                                    .min_size(Vec2::new(76.0, 30.0)),
+                                            )
+                                            .clicked()
+                                        {
                                             self.refresh_containers(ctx);
                                         }
                                     },
                                 );
                             });
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
 
                             if let Some(err) = &self.containers_error {
                                 egui::Frame::NONE
@@ -2977,95 +3291,188 @@ impl VmStudioApp {
                                             let selected = self.selected_container_id.as_deref()
                                                 == Some(c.id.as_str());
                                             let fill = if selected { p.card_hover } else { p.card_bg };
-                                            let resp = egui::Frame::NONE
-                                                .fill(fill)
-                                                .stroke(Stroke::new(
-                                                    1.0_f32,
-                                                    if selected { p.accent } else { p.border },
-                                                ))
-                                                .corner_radius(CornerRadius::same(10))
-                                                .inner_margin(Margin::symmetric(12, 10))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    ui.horizontal(|ui| {
-                                                        let (dr, _) = ui.allocate_exact_size(
-                                                            Vec2::splat(10.0),
-                                                            egui::Sense::hover(),
-                                                        );
-                                                        ui.painter().circle_filled(
-                                                            dr.center(),
-                                                            3.5,
-                                                            if c.running {
-                                                                p.green
-                                                            } else {
-                                                                p.fg_tertiary
-                                                            },
-                                                        );
-                                                        ui.vertical(|ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.label(
-                                                                    egui::RichText::new(&c.name)
-                                                                        .size(13.5)
-                                                                        .strong()
-                                                                        .color(p.fg),
-                                                                );
-                                                                if let Some(proj) = &c.project {
-                                                                    theme::pill_badge(
-                                                                        ui,
-                                                                        proj,
-                                                                        p.fg_secondary,
-                                                                        p.capsule_fill,
+                                            let dot_color = if c.paused {
+                                                p.orange
+                                            } else if c.running {
+                                                p.green
+                                            } else {
+                                                p.fg_tertiary
+                                            };
+
+                                            ui.push_id(&c.id, |ui| {
+                                                egui::Frame::NONE
+                                                    .fill(fill)
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        if selected { p.accent } else { p.border },
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .inner_margin(Margin::symmetric(14, 12))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 10.0;
+
+                                                            // Clickable left info area (does NOT intercept button clicks)
+                                                            let info_resp = ui
+                                                                .horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                                                    let (dr, _) = ui.allocate_exact_size(
+                                                                        Vec2::splat(12.0),
+                                                                        egui::Sense::hover(),
                                                                     );
-                                                                }
-                                                            });
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{} · {}",
-                                                                    c.image, c.status
-                                                                ))
-                                                                .size(11.5)
-                                                                .color(p.fg_secondary),
-                                                            );
-                                                        });
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if ui.small_button("Remove").clicked()
-                                                                {
-                                                                    act = Some(("rm", c.id.clone()));
-                                                                }
-                                                                if c.running {
+                                                                    ui.painter().circle_filled(
+                                                                        dr.center(),
+                                                                        4.5,
+                                                                        dot_color,
+                                                                    );
+                                                                    ui.vertical(|ui| {
+                                                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                                                        ui.horizontal(|ui| {
+                                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                                            ui.label(
+                                                                                egui::RichText::new(&c.name)
+                                                                                    .size(14.0)
+                                                                                    .strong()
+                                                                                    .color(p.fg),
+                                                                            );
+                                                                            if c.paused {
+                                                                                theme::pill_badge(
+                                                                                    ui,
+                                                                                    "Paused",
+                                                                                    p.orange,
+                                                                                    Color32::from_rgba_unmultiplied(
+                                                                                        255, 149, 0, 36,
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                            if let Some(proj) = &c.project {
+                                                                                theme::pill_badge(
+                                                                                    ui,
+                                                                                    proj,
+                                                                                    p.fg_secondary,
+                                                                                    p.capsule_fill,
+                                                                                );
+                                                                            }
+                                                                        });
+                                                                        ui.label(
+                                                                            egui::RichText::new(format!(
+                                                                                "{} · {}",
+                                                                                c.image, c.status
+                                                                            ))
+                                                                            .size(12.0)
+                                                                            .color(p.fg_secondary),
+                                                                        );
+                                                                    });
+                                                                })
+                                                                .response
+                                                                .interact(egui::Sense::click());
+
+                                                            if info_resp.clicked() {
+                                                                self.selected_container_id =
+                                                                    Some(c.id.clone());
+                                                                load_logs_for = Some(c.id.clone());
+                                                            }
+
+                                                            // Right-aligned full-size action buttons
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                                    let btn_sz = Vec2::new(74.0, 30.0);
+
                                                                     if ui
-                                                                        .small_button("Stop")
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                egui::RichText::new(
+                                                                                    "Remove",
+                                                                                )
+                                                                                .color(p.red),
+                                                                            )
+                                                                            .min_size(btn_sz),
+                                                                        )
                                                                         .clicked()
                                                                     {
                                                                         act = Some((
-                                                                            "stop",
+                                                                            "rm",
                                                                             c.id.clone(),
                                                                         ));
                                                                     }
-                                                                } else if ui
-                                                                    .small_button("Start")
-                                                                    .clicked()
-                                                                {
-                                                                    act = Some((
-                                                                        "start",
-                                                                        c.id.clone(),
-                                                                    ));
-                                                                }
-                                                            },
-                                                        );
+
+                                                                    if c.running {
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    "Stop",
+                                                                                )
+                                                                                .min_size(btn_sz),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            act = Some((
+                                                                                "stop",
+                                                                                c.id.clone(),
+                                                                            ));
+                                                                        }
+                                                                        if c.paused {
+                                                                            if ui
+                                                                                .add(
+                                                                                    egui::Button::new(
+                                                                                        egui::RichText::new(
+                                                                                            "Unpause",
+                                                                                        )
+                                                                                        .color(Color32::WHITE),
+                                                                                    )
+                                                                                    .fill(p.orange)
+                                                                                    .min_size(btn_sz),
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                act = Some((
+                                                                                    "unpause",
+                                                                                    c.id.clone(),
+                                                                                ));
+                                                                            }
+                                                                        } else if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    "Pause",
+                                                                                )
+                                                                                .min_size(btn_sz),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            act = Some((
+                                                                                "pause",
+                                                                                c.id.clone(),
+                                                                            ));
+                                                                        }
+                                                                    } else if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                egui::RichText::new(
+                                                                                    "Start",
+                                                                                )
+                                                                                .color(Color32::WHITE),
+                                                                            )
+                                                                            .fill(p.accent)
+                                                                            .min_size(btn_sz),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        act = Some((
+                                                                            "start",
+                                                                            c.id.clone(),
+                                                                        ));
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
                                                     });
-                                                })
-                                                .response
-                                                .interact(egui::Sense::click());
-                                            if resp.clicked() {
-                                                self.selected_container_id = Some(c.id.clone());
-                                                load_logs_for = Some(c.id.clone());
-                                            }
-                                            ui.add_space(6.0);
+                                            });
+                                            ui.add_space(8.0);
                                         }
                                         ui.add_space(10.0);
                                     }
@@ -3077,8 +3484,9 @@ impl VmStudioApp {
                             if let Some((op, id)) = act {
                                 self.busy_status = Some(format!("Running container {}…", op));
                                 let caps = self.caps.clone();
+                                let pref = self.store.containers.engine;
                                 self.spawn_bg(ctx, move |tx| {
-                                    let result = backend::container_action(&caps, op, &id);
+                                    let result = backend::container_action(&caps, pref, op, &id);
                                     let _ = tx.send(BgEvent::ContainerActionDone {
                                         op: op.to_string(),
                                         result,
@@ -3091,6 +3499,7 @@ impl VmStudioApp {
 
             if self.containers_sidebar_open {
                 let mut reload_logs_for: Option<String> = None;
+                let mut copy_logs = false;
                 ui.allocate_ui_with_layout(
                     Vec2::new(sidebar_w, avail_h),
                     egui::Layout::top_down(egui::Align::Min),
@@ -3098,87 +3507,223 @@ impl VmStudioApp {
                         egui::Frame::NONE
                             .fill(p.sidebar_bg)
                             .stroke(Stroke::new(1.0_f32, p.separator))
-                            .inner_margin(Margin::same(14))
+                            .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
-                                ui.set_width((sidebar_w - 28.0).max(200.0));
-                                ui.set_min_height((avail_h - 28.0).max(120.0));
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                let inner_w = (sidebar_w - 32.0).max(220.0);
+                                ui.set_width(inner_w);
+                                ui.set_min_height((avail_h - 32.0).max(160.0));
                                 if let Some(sel_id) = self.selected_container_id.clone() {
                                     if let Some(c) =
                                         self.containers.iter().find(|x| x.id == sel_id).cloned()
                                     {
-                                        ui.label(
-                                            egui::RichText::new(&c.name).size(14.5).strong(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(&c.image)
-                                                .size(12.0)
-                                                .color(p.fg_secondary),
-                                        );
-                                        ui.add_space(6.0);
-                                        if !c.ports.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(format!("Ports: {}", c.ports))
-                                                    .size(11.5)
-                                                    .color(p.fg_secondary),
-                                            );
-                                        }
-                                        ui.add_space(10.0);
+                                        let (st_label, st_color) = if c.paused {
+                                            ("Paused", p.orange)
+                                        } else if c.running {
+                                            ("Running", p.green)
+                                        } else {
+                                            ("Stopped", p.fg_tertiary)
+                                        };
+
+                                        // Container metadata header card
+                                        egui::Frame::NONE
+                                            .fill(p.card_bg)
+                                            .stroke(Stroke::new(1.0_f32, p.border))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let (dr, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(10.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        dr.center(),
+                                                        4.2,
+                                                        st_color,
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(&c.name)
+                                                            .size(15.0)
+                                                            .strong()
+                                                            .color(p.fg),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            theme::pill_badge(
+                                                                ui,
+                                                                st_label,
+                                                                st_color,
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    st_color.r(),
+                                                                    st_color.g(),
+                                                                    st_color.b(),
+                                                                    32,
+                                                                ),
+                                                            );
+                                                            theme::pill_badge(
+                                                                ui,
+                                                                &c.engine,
+                                                                p.fg_secondary,
+                                                                p.capsule_fill,
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new(&c.image)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(p.fg_secondary),
+                                                );
+                                                if !c.ports.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "Ports: {}",
+                                                            c.ports
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(p.fg_secondary),
+                                                    );
+                                                }
+                                            });
+
+                                        ui.add_space(4.0);
+
+                                        // Live Logs toolbar
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (lr, _) = ui.allocate_exact_size(
+                                                Vec2::splat(8.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                lr.center(),
+                                                3.5,
+                                                if c.running { p.green } else { p.fg_tertiary },
+                                            );
                                             ui.label(
-                                                egui::RichText::new("Log")
-                                                    .size(12.0)
+                                                egui::RichText::new("LIVE LOGS")
+                                                    .size(11.5)
                                                     .strong()
                                                     .color(p.fg_secondary),
                                             );
+
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui.small_button("Reload").clicked() {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new("Reload")
+                                                                .min_size(Vec2::new(62.0, 26.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
                                                         reload_logs_for = Some(c.id.clone());
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new("Copy")
+                                                                .min_size(Vec2::new(54.0, 26.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        copy_logs = true;
                                                     }
                                                 },
                                             );
                                         });
-                                        ui.add_space(6.0);
+
+                                        // Terminal-style color-coded live log viewer
                                         egui::Frame::NONE
                                             .fill(p.view_bg)
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::same(8))
+                                            .stroke(Stroke::new(1.0_f32, p.border))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::same(10))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
+                                                ui.set_min_height(
+                                                    (ui.available_height() - 4.0).max(160.0),
+                                                );
                                                 egui::ScrollArea::vertical()
                                                     .id_salt("containers_log_scroll")
+                                                    .stick_to_bottom(true)
                                                     .auto_shrink([false, false])
                                                     .show(ui, |ui| {
-                                                        let txt = if self
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        if self
                                                             .container_logs_text
                                                             .trim()
                                                             .is_empty()
                                                         {
-                                                            "No output yet."
-                                                        } else {
-                                                            &self.container_logs_text
-                                                        };
-                                                        ui.label(
-                                                            egui::RichText::new(txt)
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    "No log output yet.",
+                                                                )
                                                                 .monospace()
-                                                                .size(11.0)
-                                                                .color(p.fg_secondary),
-                                                        );
+                                                                .size(11.5)
+                                                                .color(p.fg_tertiary),
+                                                            );
+                                                        } else {
+                                                            for line in
+                                                                self.container_logs_text.lines()
+                                                            {
+                                                                let lower = line.to_lowercase();
+                                                                let col = if lower.contains("error")
+                                                                    || lower.contains("fatal")
+                                                                    || lower.contains("panic")
+                                                                    || lower.contains("[emerg]")
+                                                                {
+                                                                    p.red
+                                                                } else if lower.contains("warn") {
+                                                                    p.orange
+                                                                } else {
+                                                                    p.fg
+                                                                };
+                                                                ui.label(
+                                                                    egui::RichText::new(line)
+                                                                        .monospace()
+                                                                        .size(11.5)
+                                                                        .color(col),
+                                                                );
+                                                            }
+                                                        }
                                                     });
                                             });
                                     }
                                 } else {
-                                    ui.label(
-                                        egui::RichText::new("Nothing Selected")
-                                            .size(13.0)
-                                            .color(p.fg_secondary),
-                                    );
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(80.0);
+                                        ui.label(
+                                            egui::RichText::new("No Container Selected")
+                                                .size(14.5)
+                                                .strong()
+                                                .color(p.fg_secondary),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Click a container on the left to inspect its live logs.",
+                                            )
+                                            .size(12.0)
+                                            .color(p.fg_tertiary),
+                                        );
+                                    });
                                 }
                             });
                     },
                 );
+                if copy_logs {
+                    ctx.copy_text(self.container_logs_text.clone());
+                    self.set_toast("Copied container logs.", false);
+                }
                 if let Some(cid) = reload_logs_for {
+                    self.container_logs_in_flight = false;
                     self.fetch_container_logs(ctx, cid);
                 }
             }
@@ -3335,159 +3880,219 @@ impl VmStudioApp {
                                                         })
                                                     };
 
-                                                    let row_frame = egui::Frame::NONE
-                                                        .fill(fill)
-                                                        .corner_radius(corners)
-                                                        .inner_margin(Margin::symmetric(12, 10))
-                                                        .show(ui, |ui| {
-                                                            ui.set_width(ui.available_width());
-                                                            ui.horizontal(|ui| {
-                                                                ui.spacing_mut().item_spacing.x =
-                                                                    10.0;
-
-                                                                let (ir, _) = ui.allocate_exact_size(
-                                                                    Vec2::splat(28.0),
-                                                                    egui::Sense::hover(),
-                                                                );
-                                                                let icon_bg =
-                                                                    Color32::from_rgba_unmultiplied(
-                                                                        accent.r(),
-                                                                        accent.g(),
-                                                                        accent.b(),
-                                                                        215,
-                                                                    );
-                                                                ui.painter().rect_filled(
-                                                                    ir,
-                                                                    CornerRadius::same(7),
-                                                                    icon_bg,
-                                                                );
-                                                                theme::draw_icon_hub(
-                                                                    ui.painter(),
-                                                                    ir,
-                                                                    Color32::WHITE,
-                                                                );
-
-                                                                ui.vertical(|ui| {
-                                                                    ui.spacing_mut().item_spacing.y =
-                                                                        2.0;
-                                                                    ui.label(
-                                                                        egui::RichText::new(&sc.name)
-                                                                            .size(13.5)
-                                                                            .strong()
-                                                                            .color(p.fg),
-                                                                    );
+                                                    let sc_id = sc.id.clone();
+                                                    let row_frame = ui
+                                                        .push_id(&sc_id, |ui| {
+                                                            egui::Frame::NONE
+                                                                .fill(fill)
+                                                                .corner_radius(corners)
+                                                                .inner_margin(Margin::symmetric(12, 10))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(ui.available_width());
                                                                     ui.horizontal(|ui| {
-                                                                        ui.spacing_mut()
-                                                                            .item_spacing
-                                                                            .x = 5.0;
-                                                                        ui.label(
-                                                                            egui::RichText::new(
-                                                                                format!(
-                                                                                    "{} · {}",
-                                                                                    sc.language
-                                                                                        .label(),
-                                                                                    target_short
-                                                                                ),
-                                                                            )
-                                                                            .size(11.5)
-                                                                            .color(p.fg_secondary),
-                                                                        );
-                                                                        if let Some((lbl, col)) =
-                                                                            last_badge
-                                                                        {
-                                                                            ui.label(
-                                                                                egui::RichText::new(
-                                                                                    format!(
-                                                                                        "· {}",
-                                                                                        lbl
-                                                                                    ),
-                                                                                )
-                                                                                .size(11.0)
-                                                                                .color(col),
-                                                                            );
-                                                                        }
-                                                                    });
-                                                                });
+                                                                        ui.spacing_mut().item_spacing.x =
+                                                                            10.0;
 
-                                                                ui.with_layout(
-                                                                    egui::Layout::right_to_left(
-                                                                        egui::Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.spacing_mut()
-                                                                            .item_spacing
-                                                                            .x = 4.0;
-                                                                        ui.menu_button(
-                                                                            egui::RichText::new(
-                                                                                "•••",
-                                                                            )
-                                                                            .size(12.0),
+                                                                        let info_resp = ui
+                                                                            .horizontal(|ui| {
+                                                                                ui.spacing_mut().item_spacing.x = 10.0;
+                                                                                let (ir, _) = ui.allocate_exact_size(
+                                                                                    Vec2::splat(28.0),
+                                                                                    egui::Sense::hover(),
+                                                                                );
+                                                                                let icon_bg =
+                                                                                    Color32::from_rgba_unmultiplied(
+                                                                                        accent.r(),
+                                                                                        accent.g(),
+                                                                                        accent.b(),
+                                                                                        215,
+                                                                                    );
+                                                                                ui.painter().rect_filled(
+                                                                                    ir,
+                                                                                    CornerRadius::same(7),
+                                                                                    icon_bg,
+                                                                                );
+                                                                                theme::draw_icon_hub(
+                                                                                    ui.painter(),
+                                                                                    ir,
+                                                                                    Color32::WHITE,
+                                                                                );
+
+                                                                                ui.vertical(|ui| {
+                                                                                    ui.spacing_mut().item_spacing.y =
+                                                                                        2.0;
+                                                                                    ui.label(
+                                                                                        egui::RichText::new(&sc.name)
+                                                                                            .size(13.5)
+                                                                                            .strong()
+                                                                                            .color(p.fg),
+                                                                                    );
+                                                                                    ui.horizontal(|ui| {
+                                                                                        ui.spacing_mut()
+                                                                                            .item_spacing
+                                                                                            .x = 5.0;
+                                                                                        ui.label(
+                                                                                            egui::RichText::new(
+                                                                                                format!(
+                                                                                                    "{} · {}",
+                                                                                                    sc.language
+                                                                                                        .label(),
+                                                                                                    target_short
+                                                                                                ),
+                                                                                            )
+                                                                                            .size(11.5)
+                                                                                            .color(p.fg_secondary),
+                                                                                        );
+                                                                                        if let Some((lbl, col)) =
+                                                                                            last_badge
+                                                                                        {
+                                                                                            ui.label(
+                                                                                                egui::RichText::new(
+                                                                                                    format!(
+                                                                                                        "· {}",
+                                                                                                        lbl
+                                                                                                    ),
+                                                                                                )
+                                                                                                .size(11.0)
+                                                                                                .color(col),
+                                                                                            );
+                                                                                        }
+                                                                                    });
+                                                                                });
+                                                                            })
+                                                                            .response
+                                                                            .interact(egui::Sense::click());
+
+                                                                        if info_resp.clicked()
+                                                                            && self.selected_script_id.as_deref()
+                                                                                != Some(sc_id.as_str())
+                                                                        {
+                                                                            self.selected_script_id =
+                                                                                Some(sc_id.clone());
+                                                                            self.hub_editing = false;
+                                                                        }
+                                                                        if info_resp.double_clicked() {
+                                                                            self.selected_script_id =
+                                                                                Some(sc_id.clone());
+                                                                            self.hub_sidebar_open = true;
+                                                                            self.hub_editing = true;
+                                                                        }
+
+                                                                        ui.with_layout(
+                                                                            egui::Layout::right_to_left(
+                                                                                egui::Align::Center,
+                                                                            ),
                                                                             |ui| {
+                                                                                ui.spacing_mut()
+                                                                                    .item_spacing
+                                                                                    .x = 4.0;
+                                                                                let popup_id = ui.make_persistent_id((
+                                                                                    "hub_row_menu",
+                                                                                    &sc_id,
+                                                                                ));
+                                                                                let menu_btn = ui
+                                                                                    .button(
+                                                                                        egui::RichText::new(
+                                                                                            "•••",
+                                                                                        )
+                                                                                        .size(12.0),
+                                                                                    )
+                                                                                    .on_hover_text("More actions");
+                                                                                if menu_btn.clicked() {
+                                                                                    ui.memory_mut(|m| {
+                                                                                        m.toggle_popup(popup_id)
+                                                                                    });
+                                                                                }
+                                                                                egui::popup_below_widget(
+                                                                                    ui,
+                                                                                    popup_id,
+                                                                                    &menu_btn,
+                                                                                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                                                                                    |ui| {
+                                                                                        ui.set_min_width(140.0);
+                                                                                        if ui
+                                                                                            .add(
+                                                                                                egui::Button::new("Run Now")
+                                                                                                    .frame(false)
+                                                                                                    .min_size(Vec2::new(130.0, 24.0)),
+                                                                                            )
+                                                                                            .clicked()
+                                                                                        {
+                                                                                            run_script_idx =
+                                                                                                Some(idx);
+                                                                                            ui.memory_mut(|m| m.close_popup());
+                                                                                        }
+                                                                                        if ui
+                                                                                            .add(
+                                                                                                egui::Button::new(
+                                                                                                    "Edit Script",
+                                                                                                )
+                                                                                                .frame(false)
+                                                                                                .min_size(Vec2::new(130.0, 24.0)),
+                                                                                            )
+                                                                                            .clicked()
+                                                                                        {
+                                                                                            self.selected_script_id =
+                                                                                                Some(sc_id.clone());
+                                                                                            self.hub_sidebar_open =
+                                                                                                true;
+                                                                                            self.hub_editing =
+                                                                                                true;
+                                                                                            ui.memory_mut(|m| m.close_popup());
+                                                                                        }
+                                                                                        if ui
+                                                                                            .add(
+                                                                                                egui::Button::new(
+                                                                                                    "Duplicate",
+                                                                                                )
+                                                                                                .frame(false)
+                                                                                                .min_size(Vec2::new(130.0, 24.0)),
+                                                                                            )
+                                                                                            .clicked()
+                                                                                        {
+                                                                                            duplicate_script_idx =
+                                                                                                Some(idx);
+                                                                                            ui.memory_mut(|m| m.close_popup());
+                                                                                        }
+                                                                                        ui.separator();
+                                                                                        if ui
+                                                                                            .add(
+                                                                                                egui::Button::new(
+                                                                                                    egui::RichText::new(
+                                                                                                        "Delete",
+                                                                                                    )
+                                                                                                    .color(p.red),
+                                                                                                )
+                                                                                                .frame(false)
+                                                                                                .min_size(Vec2::new(130.0, 24.0)),
+                                                                                            )
+                                                                                            .clicked()
+                                                                                        {
+                                                                                            delete_script_idx =
+                                                                                                Some(idx);
+                                                                                            ui.memory_mut(|m| m.close_popup());
+                                                                                        }
+                                                                                    },
+                                                                                );
                                                                                 if ui
-                                                                                    .button("Run Now")
+                                                                                    .add_enabled(
+                                                                                        !is_running,
+                                                                                        egui::Button::new(
+                                                                                            "Run",
+                                                                                        )
+                                                                                        .small(),
+                                                                                    )
                                                                                     .clicked()
                                                                                 {
                                                                                     run_script_idx =
                                                                                         Some(idx);
-                                                                                    ui.close_menu();
-                                                                                }
-                                                                                if ui
-                                                                                    .button(
-                                                                                        "Edit Script",
-                                                                                    )
-                                                                                    .clicked()
-                                                                                {
-                                                                                    self.selected_script_id =
-                                                                                        Some(sc.id.clone());
-                                                                                    self.hub_sidebar_open =
-                                                                                        true;
-                                                                                    self.hub_editing =
-                                                                                        true;
-                                                                                    ui.close_menu();
-                                                                                }
-                                                                                if ui
-                                                                                    .button(
-                                                                                        "Duplicate",
-                                                                                    )
-                                                                                    .clicked()
-                                                                                {
-                                                                                    duplicate_script_idx =
-                                                                                        Some(idx);
-                                                                                    ui.close_menu();
-                                                                                }
-                                                                                ui.separator();
-                                                                                if ui
-                                                                                    .button(
-                                                                                        egui::RichText::new(
-                                                                                            "Delete",
-                                                                                        )
-                                                                                        .color(p.red),
-                                                                                    )
-                                                                                    .clicked()
-                                                                                {
-                                                                                    delete_script_idx =
-                                                                                        Some(idx);
-                                                                                    ui.close_menu();
                                                                                 }
                                                                             },
                                                                         );
-                                                                        if ui
-                                                                            .add_enabled(
-                                                                                !is_running,
-                                                                                egui::Button::new(
-                                                                                    "Run",
-                                                                                )
-                                                                                .small(),
-                                                                            )
-                                                                            .clicked()
-                                                                        {
-                                                                            run_script_idx =
-                                                                                Some(idx);
-                                                                        }
-                                                                    },
-                                                                );
-                                                            });
-                                                        });
+                                                                    });
+                                                                })
+                                                        })
+                                                        .inner;
 
                                                     if selected {
                                                         let r = row_frame.response.rect;
@@ -3503,24 +4108,6 @@ impl VmStudioApp {
                                                             CornerRadius::same(2),
                                                             accent,
                                                         );
-                                                    }
-
-                                                    let resp = row_frame
-                                                        .response
-                                                        .interact(egui::Sense::click());
-                                                    if resp.clicked()
-                                                        && self.selected_script_id.as_deref()
-                                                            != Some(sc.id.as_str())
-                                                    {
-                                                        self.selected_script_id =
-                                                            Some(sc.id.clone());
-                                                        self.hub_editing = false;
-                                                    }
-                                                    if resp.double_clicked() {
-                                                        self.selected_script_id =
-                                                            Some(sc.id.clone());
-                                                        self.hub_sidebar_open = true;
-                                                        self.hub_editing = true;
                                                     }
                                                 }
                                             });
@@ -3697,7 +4284,7 @@ impl VmStudioApp {
                                                             |ui| {
                                                                 if ui
                                                                     .add(
-                                                                        egui::TextEdit::singleline(
+                                                                        theme::text_input(
                                                                             &mut sc.name,
                                                                         )
                                                                         .desired_width(320.0),
@@ -4431,6 +5018,36 @@ impl VmStudioApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
+                    ui.label("Container engine");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for pref in [
+                            ContainerEnginePreference::Podman,
+                            ContainerEnginePreference::Docker,
+                            ContainerEnginePreference::Auto,
+                        ] {
+                            let available = match pref {
+                                ContainerEnginePreference::Auto => true,
+                                ContainerEnginePreference::Docker => self.caps.docker_path.is_some(),
+                                ContainerEnginePreference::Podman => self.caps.podman_path.is_some(),
+                            };
+                            if ui
+                                .add_enabled(
+                                    available,
+                                    egui::Button::new(pref.label())
+                                        .selected(self.store.containers.engine == pref),
+                                )
+                                .clicked()
+                            {
+                                self.store.containers.engine = pref;
+                                self.last_containers_refresh =
+                                    Instant::now() - Duration::from_secs(30);
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
                     ui.label("Default CPU limit");
                     if ui
                         .add(egui::Slider::new(
@@ -4503,7 +5120,7 @@ impl VmStudioApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.new_location_input)
+                theme::text_input(&mut self.new_location_input)
                     .hint_text("/path/to/vm-folder")
                     .desired_width(340.0),
             );
@@ -4718,8 +5335,23 @@ impl VmStudioApp {
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
-                for (i, ag) in self.coding_agents.iter().enumerate() {
-                    if i > 0 {
+                let installed: Vec<(usize, &CodingAgentEntry)> = self
+                    .coding_agents
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ag)| ag.status != AgentInstallStatus::NotFound)
+                    .collect();
+                if installed.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No supported coding agents are installed on this PC yet.",
+                        )
+                        .size(12.0)
+                        .color(p.fg_secondary),
+                    );
+                }
+                for (row_i, (i, ag)) in installed.into_iter().enumerate() {
+                    if row_i > 0 {
                         ui.separator();
                     }
                     ui.horizontal(|ui| {
@@ -4734,13 +5366,7 @@ impl VmStudioApp {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             match ag.status {
-                                AgentInstallStatus::NotFound => {
-                                    ui.label(
-                                        egui::RichText::new("Not found on this PC")
-                                            .size(11.5)
-                                            .color(p.fg_tertiary),
-                                    );
-                                }
+                                AgentInstallStatus::NotFound => {}
                                 AgentInstallStatus::Available => {
                                     if ui
                                         .add(
@@ -5027,7 +5653,7 @@ impl VmStudioApp {
                                                         ui.label("Name");
                                                         changed |= ui
                                                             .add(
-                                                                egui::TextEdit::singleline(
+                                                                theme::text_input(
                                                                     &mut vm.name,
                                                                 )
                                                                 .desired_width(280.0),
@@ -5039,7 +5665,7 @@ impl VmStudioApp {
                                                         ui.label("SSH User");
                                                         changed |= ui
                                                             .add(
-                                                                egui::TextEdit::singleline(
+                                                                theme::text_input(
                                                                     &mut vm.account_user,
                                                                 )
                                                                 .desired_width(200.0),
@@ -5050,7 +5676,7 @@ impl VmStudioApp {
                                                         ui.label("ISO Image");
                                                         changed |= ui
                                                             .add(
-                                                                egui::TextEdit::singleline(
+                                                                theme::text_input(
                                                                     &mut vm.iso_path,
                                                                 )
                                                                 .hint_text(
@@ -5261,14 +5887,14 @@ impl VmStudioApp {
                                                     }
                                                     ui.horizontal(|ui| {
                                                         ui.add(
-                                                            egui::TextEdit::singleline(
+                                                            theme::text_input(
                                                                 &mut self.new_pf_label,
                                                             )
                                                             .hint_text("Label")
                                                             .desired_width(100.0),
                                                         );
                                                         ui.add(
-                                                            egui::TextEdit::singleline(
+                                                            theme::text_input(
                                                                 &mut self.new_pf_host,
                                                             )
                                                             .hint_text("Host port")
@@ -5276,7 +5902,7 @@ impl VmStudioApp {
                                                         );
                                                         ui.label("→");
                                                         ui.add(
-                                                            egui::TextEdit::singleline(
+                                                            theme::text_input(
                                                                 &mut self.new_pf_guest,
                                                             )
                                                             .hint_text("VM port")
@@ -5398,14 +6024,14 @@ impl VmStudioApp {
                                                     }
                                                     ui.horizontal(|ui| {
                                                         ui.add(
-                                                            egui::TextEdit::singleline(
+                                                            theme::text_input(
                                                                 &mut self.new_folder_name,
                                                             )
                                                             .hint_text("Name")
                                                             .desired_width(90.0),
                                                         );
                                                         ui.add(
-                                                            egui::TextEdit::singleline(
+                                                            theme::text_input(
                                                                 &mut self.new_folder_path,
                                                             )
                                                             .hint_text("/host/folder")
@@ -5690,12 +6316,12 @@ impl VmStudioApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_size([520.0, 480.0])
+            .default_size([540.0, 540.0])
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("new_vm_modal_scroll")
-                    .max_height(430.0)
+                    .max_height(480.0)
                     .show(ui, |ui| {
                         egui::Frame::NONE
                             .fill(p.card_bg)
@@ -5751,7 +6377,7 @@ impl VmStudioApp {
                                                 browse_iso = true;
                                             }
                                             ui.add(
-                                                egui::TextEdit::singleline(
+                                                theme::text_input(
                                                     &mut self.new_vm.iso_path,
                                                 )
                                                 .hint_text("Any Linux or Windows .iso")
@@ -5814,7 +6440,7 @@ impl VmStudioApp {
                                         |ui| {
                                             if ui
                                                 .add(
-                                                    egui::TextEdit::singleline(
+                                                    theme::text_input(
                                                         &mut self.new_vm.name,
                                                     )
                                                     .desired_width(280.0),
@@ -5832,7 +6458,7 @@ impl VmStudioApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.add(
-                                                egui::TextEdit::singleline(
+                                                theme::text_input(
                                                     &mut self.new_vm.account_user,
                                                 )
                                                 .hint_text("Used for SSH exec fallback")
@@ -6009,14 +6635,14 @@ impl VmStudioApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size([380.0, 155.0])
+                .fixed_size([400.0, 175.0])
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label("Enter a name for the snapshot.");
                     ui.add_space(6.0);
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut self.snapshot_name_input)
+                            theme::text_input(&mut self.snapshot_name_input)
                                 .desired_width(f32::INFINITY),
                         )
                         .changed()
@@ -6071,7 +6697,7 @@ impl VmStudioApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size([460.0, 325.0])
+                .default_size([480.0, 390.0])
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -6108,7 +6734,7 @@ impl VmStudioApp {
                     ui.horizontal(|ui| {
                         ui.label("Name");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.new_computer.name)
+                            theme::text_input(&mut self.new_computer.name)
                                 .hint_text("Studio Workstation")
                                 .desired_width(270.0),
                         );
@@ -6117,7 +6743,7 @@ impl VmStudioApp {
                         ui.label("Address");
                         if ui
                             .add(
-                                egui::TextEdit::singleline(&mut self.new_computer.address)
+                                theme::text_input(&mut self.new_computer.address)
                                     .hint_text("192.168.1.20 or ssh.example.com")
                                     .desired_width(270.0),
                             )
@@ -6129,12 +6755,12 @@ impl VmStudioApp {
                     ui.horizontal(|ui| {
                         ui.label("User name");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.new_computer.username)
+                            theme::text_input(&mut self.new_computer.username)
                                 .desired_width(140.0),
                         );
                         ui.label("Port");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.new_computer.port)
+                            theme::text_input(&mut self.new_computer.port)
                                 .desired_width(60.0),
                         );
                     });
@@ -6143,7 +6769,7 @@ impl VmStudioApp {
                         ui.horizontal(|ui| {
                             ui.label("Key path");
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.new_computer.key_path)
+                                theme::text_input(&mut self.new_computer.key_path)
                                     .hint_text("Optional (defaults to ~/.ssh/id_*)")
                                     .desired_width(270.0),
                             );
@@ -6213,27 +6839,68 @@ impl VmStudioApp {
         if self.show_container_gallery {
             let mut open = self.show_container_gallery;
             let mut run_spec: Option<(String, Option<u16>, Option<u16>)> = None;
+            let creating_now = self.container_creating.is_some();
 
             egui::Window::new("New Container")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_size([640.0, 470.0])
+                .default_size([660.0, 500.0])
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
+                    if let Some(creating_img) = &self.container_creating {
+                        egui::Frame::NONE
+                            .fill(p.accent_soft)
+                            .stroke(Stroke::new(1.0_f32, p.accent))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Pulling & starting {}… (you can keep using VM Studio)",
+                                            creating_img
+                                        ))
+                                        .size(12.5)
+                                        .color(p.fg),
+                                    );
+                                });
+                            });
+                        ui.add_space(8.0);
+                    }
+                    if let Some(err) = &self.container_create_error {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(255, 69, 58, 28))
+                            .stroke(Stroke::new(1.0_f32, p.red))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new(err).size(12.0).color(p.red));
+                            });
+                        ui.add_space(8.0);
+                    }
+
                     egui::Frame::NONE
                         .fill(p.capsule_fill)
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::symmetric(12, 6))
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.gallery_search)
-                                    .frame(false)
-                                    .hint_text(
-                                        "Search gallery or enter any image (e.g. alpine:latest, mongo:7)",
-                                    )
-                                    .desired_width(f32::INFINITY),
-                            );
+                            if ui
+                                .add(
+                                    theme::text_input(&mut self.gallery_search)
+                                        .frame(false)
+                                        .hint_text(
+                                            "Search gallery or enter any image (e.g. alpine:latest, mongo:7)",
+                                        )
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .changed()
+                            {
+                                self.container_create_error = None;
+                            }
                         });
                     ui.add_space(8.0);
 
@@ -6254,12 +6921,14 @@ impl VmStudioApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
-                                                .add(
+                                                .add_enabled(
+                                                    !creating_now,
                                                     egui::Button::new(
                                                         egui::RichText::new("Pull & Run")
                                                             .color(Color32::WHITE),
                                                     )
-                                                    .fill(p.accent),
+                                                    .fill(p.accent)
+                                                    .min_size(Vec2::new(92.0, 32.0)),
                                                 )
                                                 .clicked()
                                             {
@@ -6273,19 +6942,19 @@ impl VmStudioApp {
                                                 run_spec = Some((raw_q.clone(), hp, cp));
                                             }
                                             ui.add(
-                                                egui::TextEdit::singleline(
+                                                theme::text_input(
                                                     &mut self.gallery_container_port,
                                                 )
                                                 .hint_text("Container port")
-                                                .desired_width(88.0),
+                                                .desired_width(96.0),
                                             );
                                             ui.label(":");
                                             ui.add(
-                                                egui::TextEdit::singleline(
+                                                theme::text_input(
                                                     &mut self.gallery_host_port,
                                                 )
                                                 .hint_text("Host port")
-                                                .desired_width(72.0),
+                                                .desired_width(80.0),
                                             );
                                         },
                                     );
@@ -6369,12 +7038,14 @@ impl VmStudioApp {
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     if ui
-                                                        .add(
+                                                        .add_enabled(
+                                                            !creating_now,
                                                             egui::Button::new(
                                                                 egui::RichText::new("Create")
                                                                     .color(Color32::WHITE),
                                                             )
-                                                            .fill(p.accent),
+                                                            .fill(p.accent)
+                                                            .min_size(Vec2::new(78.0, 30.0)),
                                                         )
                                                         .clicked()
                                                     {
@@ -6406,18 +7077,25 @@ impl VmStudioApp {
                 });
 
             if let Some((image_ref, hp, cp)) = run_spec {
+                self.container_creating = Some(image_ref.clone());
+                self.container_create_error = None;
                 self.busy_status = Some(format!("Starting container {}…", image_ref));
                 let caps = self.caps.clone();
+                let pref = self.store.containers.engine;
                 let cpu_lim = Some(self.store.containers.cpu_limit);
                 let mem_lim = Some(self.store.containers.memory_limit_gb);
                 self.spawn_bg(ctx, move |tx| {
-                    let result =
-                        backend::container_run(&caps, &image_ref, None, hp, cp, cpu_lim, mem_lim);
+                    let result = backend::container_run(
+                        &caps, pref, &image_ref, None, hp, cp, cpu_lim, mem_lim,
+                    );
                     let _ = tx.send(BgEvent::ContainerRunDone {
                         image: image_ref,
                         result,
                     });
                 });
+            }
+            if !open {
+                self.container_create_error = None;
             }
             self.show_container_gallery = open;
         }
@@ -6462,6 +7140,9 @@ impl eframe::App for VmStudioApp {
             .any(|v| self.tracker.phase(&v.id).is_active())
             || self.busy_status.is_some()
             || !self.running_script_ids.is_empty()
+            || (self.section == MainSection::Containers
+                && self.containers_sidebar_open
+                && self.selected_container_id.is_some())
         {
             ctx.request_repaint_after(Duration::from_millis(500));
         }

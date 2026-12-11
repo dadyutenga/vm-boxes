@@ -206,9 +206,9 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> Palette {
     style.visuals.selection.bg_fill = p.accent_soft;
     style.visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
 
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(12.0, 5.0);
-    style.spacing.interact_size.y = 28.0;
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.interact_size.y = 32.0;
 
     style.text_styles.insert(
         TextStyle::Heading,
@@ -453,6 +453,14 @@ pub fn beta_badge(ui: &mut Ui, p: Palette) {
         p.fg_secondary,
         Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), 26),
     );
+}
+
+/// Styled single-line text input with comfortable height and inner padding across the app.
+pub fn text_input(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .margin(egui::Margin::symmetric(10, 8))
+        .min_size(Vec2::new(0.0, 34.0))
+        .vertical_align(egui::Align::Center)
 }
 
 pub fn pill_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {

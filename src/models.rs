@@ -401,10 +401,30 @@ impl HostScriptsPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ContainerEnginePreference {
+    #[default]
+    Auto,
+    Docker,
+    Podman,
+}
+
+impl ContainerEnginePreference {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ContainerEnginePreference::Auto => "Auto",
+            ContainerEnginePreference::Docker => "Docker",
+            ContainerEnginePreference::Podman => "Podman",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainersSettings {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub engine: ContainerEnginePreference,
     #[serde(default = "default_container_cpus")]
     pub cpu_limit: u32,
     #[serde(default = "default_container_ram")]
@@ -423,6 +443,7 @@ impl Default for ContainersSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            engine: ContainerEnginePreference::Auto,
             cpu_limit: 4,
             memory_limit_gb: 4,
         }
@@ -536,6 +557,7 @@ pub struct ContainerItem {
     pub status: String,
     pub ports: String,
     pub running: bool,
+    pub paused: bool,
     pub project: Option<String>,
     pub engine: String,
 }

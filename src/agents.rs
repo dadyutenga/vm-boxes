@@ -1711,7 +1711,8 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmstudio_list_containers" => match backend::list_containers(caps) {
+        "vmstudio_list_containers" => match backend::list_containers(caps, store.containers.engine)
+        {
             Ok(list) => {
                 let items: Vec<Value> = list
                     .iter()
@@ -1722,6 +1723,7 @@ pub fn dispatch_mcp_tool(
                             "image": c.image,
                             "status": c.status,
                             "running": c.running,
+                            "paused": c.paused,
                             "ports": c.ports,
                             "project": c.project,
                             "engine": c.engine
@@ -1743,6 +1745,7 @@ pub fn dispatch_mcp_tool(
                 .map(|v| v as u16);
             match backend::container_run(
                 caps,
+                store.containers.engine,
                 image,
                 name,
                 hp,
@@ -1768,7 +1771,7 @@ pub fn dispatch_mcp_tool(
         "vmstudio_container_exec" => {
             let id = args.get("container").and_then(|v| v.as_str()).unwrap_or("");
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            match backend::container_exec(caps, id, cmd) {
+            match backend::container_exec(caps, store.containers.engine, id, cmd) {
                 Ok(out) => mcp_text(out, false),
                 Err(e) => mcp_text(e, true),
             }
@@ -1985,12 +1988,20 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "Not found".into())
             );
-            println!(
-                "Container Engine: {}",
-                backend::container_engine_bin(&caps)
+            let engine_summary = match (&caps.docker_path, &caps.podman_path) {
+                (Some(d), Some(p)) => format!(
+                    "docker ({}), podman ({}) [active: {}]",
+                    d.display(),
+                    p.display(),
+                    backend::container_engine_bin_for(&caps, store.containers.engine)
+                        .map(|(n, _)| n)
+                        .unwrap_or("none")
+                ),
+                _ => backend::container_engine_bin(&caps)
                     .map(|(n, p)| format!("{} ({})", n, p.display()))
-                    .unwrap_or_else(|| "Not found".into())
-            );
+                    .unwrap_or_else(|| "Not found".into()),
+            };
+            println!("Container Engine: {}", engine_summary);
             println!("VMs in library: {}", store.vms.len());
             println!(
                 "AI Agents: {} detected, {} connected (manage VMs: {})",

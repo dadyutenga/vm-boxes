@@ -1,7 +1,7 @@
 use crate::models::{
-    AgentActivityEvent, ContainerItem, DisplaySizing, HostCapabilities, LibraryStore,
-    RemoteComputer, RemoteConnectionState, RemoteTransport, ScriptLanguage, ScriptRun,
-    ScriptRunStatus, VmConfig, VmPhase,
+    AgentActivityEvent, ContainerEnginePreference, ContainerItem, DisplaySizing, HostCapabilities,
+    LibraryStore, RemoteComputer, RemoteConnectionState, RemoteTransport, ScriptLanguage,
+    ScriptRun, ScriptRunStatus, VmConfig, VmPhase,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -2486,17 +2486,33 @@ pub fn exec_remote_computer(
 // ============================================================================
 
 pub fn container_engine_bin(caps: &HostCapabilities) -> Option<(&'static str, &PathBuf)> {
-    if let Some(p) = &caps.docker_path {
-        Some(("docker", p))
-    } else if let Some(p) = &caps.podman_path {
-        Some(("podman", p))
-    } else {
-        None
+    container_engine_bin_for(caps, ContainerEnginePreference::Auto)
+}
+
+pub fn container_engine_bin_for(
+    caps: &HostCapabilities,
+    pref: ContainerEnginePreference,
+) -> Option<(&'static str, &PathBuf)> {
+    match pref {
+        ContainerEnginePreference::Docker => caps.docker_path.as_ref().map(|p| ("docker", p)),
+        ContainerEnginePreference::Podman => caps.podman_path.as_ref().map(|p| ("podman", p)),
+        ContainerEnginePreference::Auto => {
+            if let Some(p) = &caps.docker_path {
+                Some(("docker", p))
+            } else if let Some(p) = &caps.podman_path {
+                Some(("podman", p))
+            } else {
+                None
+            }
+        }
     }
 }
 
-pub fn list_containers(caps: &HostCapabilities) -> Result<Vec<ContainerItem>, String> {
-    let Some((engine, bin)) = container_engine_bin(caps) else {
+pub fn list_containers(
+    caps: &HostCapabilities,
+    pref: ContainerEnginePreference,
+) -> Result<Vec<ContainerItem>, String> {
+    let Some((engine, bin)) = container_engine_bin_for(caps, pref) else {
         return Ok(Vec::new());
     };
     let out = Command::new(bin)
@@ -2516,7 +2532,8 @@ pub fn list_containers(caps: &HostCapabilities) -> Result<Vec<ContainerItem>, St
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() >= 4 {
             let status = cols[3].to_string();
-            let running = status.starts_with("Up");
+            let paused = status.contains("(Paused)") || status.eq_ignore_ascii_case("Paused");
+            let running = status.starts_with("Up") || paused;
             let project = cols
                 .get(5)
                 .map(|s| s.trim())
@@ -2529,6 +2546,7 @@ pub fn list_containers(caps: &HostCapabilities) -> Result<Vec<ContainerItem>, St
                 status,
                 ports: cols.get(4).copied().unwrap_or("").to_string(),
                 running,
+                paused,
                 project,
                 engine: engine.to_string(),
             });
@@ -2537,16 +2555,29 @@ pub fn list_containers(caps: &HostCapabilities) -> Result<Vec<ContainerItem>, St
     Ok(list)
 }
 
-pub fn container_action(caps: &HostCapabilities, action: &str, id: &str) -> Result<String, String> {
-    let Some((_, bin)) = container_engine_bin(caps) else {
+pub fn container_action(
+    caps: &HostCapabilities,
+    pref: ContainerEnginePreference,
+    action: &str,
+    id: &str,
+) -> Result<String, String> {
+    let Some((_, bin)) = container_engine_bin_for(caps, pref) else {
         return Err("No container engine (docker or podman) found.".into());
     };
+    // Podman refuses to stop or clean up a paused (frozen cgroup) container; unpause first if needed.
+    if action == "stop" || action == "rm" {
+        let _ = Command::new(bin)
+            .args(["unpause", id])
+            .stdin(Stdio::null())
+            .output();
+    }
     let args: Vec<&str> = match action {
         "rm" => vec!["rm", "-f", id],
         other => vec![other, id],
     };
     let out = Command::new(bin)
         .args(&args)
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -2556,12 +2587,17 @@ pub fn container_action(caps: &HostCapabilities, action: &str, id: &str) -> Resu
     }
 }
 
-pub fn container_logs(caps: &HostCapabilities, id: &str) -> Result<String, String> {
-    let Some((_, bin)) = container_engine_bin(caps) else {
+pub fn container_logs(
+    caps: &HostCapabilities,
+    pref: ContainerEnginePreference,
+    id: &str,
+) -> Result<String, String> {
+    let Some((_, bin)) = container_engine_bin_for(caps, pref) else {
         return Err("No container engine found.".into());
     };
     let out = Command::new(bin)
-        .args(["logs", "--tail", "80", id])
+        .args(["logs", "--tail", "200", id])
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| e.to_string())?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -2572,8 +2608,21 @@ pub fn container_logs(caps: &HostCapabilities, id: &str) -> Result<String, Strin
     Ok(text)
 }
 
+/// Finds a free local TCP port starting at `preferred` so container creation doesn't fail on port conflicts.
+pub fn find_available_host_port(preferred: u16) -> u16 {
+    let start = preferred.max(1024);
+    for port in start..=65534 {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    start
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn container_run(
     caps: &HostCapabilities,
+    pref: ContainerEnginePreference,
     image: &str,
     name: Option<&str>,
     host_port: Option<u16>,
@@ -2581,10 +2630,39 @@ pub fn container_run(
     cpu_limit: Option<u32>,
     memory_limit_gb: Option<u32>,
 ) -> Result<String, String> {
-    let Some((_, bin)) = container_engine_bin(caps) else {
+    let Some((engine, bin)) = container_engine_bin_for(caps, pref) else {
         return Err("No container engine (docker or podman) found.".into());
     };
+    let image_ref = image.trim();
+    if image_ref.is_empty() {
+        return Err("Enter a container image name.".into());
+    }
+    let qualified_image = if engine == "podman" && !image_ref.contains('/') {
+        format!("docker.io/library/{}", image_ref)
+    } else {
+        image_ref.to_string()
+    };
+
+    let lower = image_ref.to_ascii_lowercase();
     let mut args = vec!["run".to_string(), "-d".to_string()];
+
+    // Keep interactive base images alive instead of exiting immediately
+    let base_name = lower.split(':').next().unwrap_or("");
+    let is_interactive_base = matches!(
+        base_name,
+        "ubuntu" | "debian" | "alpine" | "fedora" | "archlinux" | "python" | "node"
+    );
+    if is_interactive_base {
+        args.push("-t".into());
+        args.push("-i".into());
+    }
+
+    // Provide a default dev password for official postgres images so startup succeeds
+    if base_name == "postgres" {
+        args.push("-e".into());
+        args.push("POSTGRES_PASSWORD=postgres".into());
+    }
+
     if let Some(n) = name {
         if !n.trim().is_empty() {
             args.push("--name".into());
@@ -2605,24 +2683,33 @@ pub fn container_run(
     }
     if let (Some(hp), Some(cp)) = (host_port, container_port) {
         if hp > 0 && cp > 0 {
+            let free_hp = find_available_host_port(hp);
             args.push("-p".into());
-            args.push(format!("{}:{}", hp, cp));
+            args.push(format!("{}:{}", free_hp, cp));
         }
     }
-    args.push(image.to_string());
+    args.push(qualified_image);
     let out = Command::new(bin)
         .args(&args)
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if !stderr.is_empty() { stderr } else { stdout })
     }
 }
 
-pub fn container_exec(caps: &HostCapabilities, id: &str, cmd: &str) -> Result<String, String> {
-    let Some((_, bin)) = container_engine_bin(caps) else {
+pub fn container_exec(
+    caps: &HostCapabilities,
+    pref: ContainerEnginePreference,
+    id: &str,
+    cmd: &str,
+) -> Result<String, String> {
+    let Some((_, bin)) = container_engine_bin_for(caps, pref) else {
         return Err("No container engine found.".into());
     };
     let out = Command::new(bin)
