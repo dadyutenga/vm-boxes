@@ -1,0 +1,272 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "original main window default width",
+      "group": "window",
+      "value": 640,
+      "unit": "px",
+      "source": "function 0x14dcd0 (vm_pal_window_constructor)"
+    },
+    {
+      "name": "original main window default height",
+      "group": "window",
+      "value": 480,
+      "unit": "px",
+      "source": "function 0x14dcd0 (vm_pal_window_constructor)"
+    },
+    {
+      "name": "original main window min width",
+      "group": "window",
+      "value": 420,
+      "unit": "px",
+      "source": "function 0x14dcd0 (vm_pal_window_constructor)"
+    },
+    {
+      "name": "original main window min height",
+      "group": "window",
+      "value": 190,
+      "unit": "px",
+      "source": "function 0x14dcd0 (vm_pal_window_constructor)"
+    },
+    {
+      "name": "main navigation section count",
+      "group": "window",
+      "value": 4,
+      "unit": "sections",
+      "source": "function 0x14dcd0 (vm_pal_window_constructor at 0x14e7a2)"
+    },
+    {
+      "name": "machines list max clamp width",
+      "group": "layout",
+      "value": 820,
+      "unit": "px",
+      "source": "function 0x31a9e0 (vm_pal_machines_view_constructor)"
+    },
+    {
+      "name": "app settings dialog width",
+      "group": "settings",
+      "value": 820,
+      "unit": "px",
+      "source": "function 0x3fc8a0 (vm_pal_settings_dialog_constructor)"
+    },
+    {
+      "name": "app settings dialog height",
+      "group": "settings",
+      "value": 600,
+      "unit": "px",
+      "source": "function 0x3fc8a0 (vm_pal_settings_dialog_constructor)"
+    },
+    {
+      "name": "app settings pane count",
+      "group": "settings",
+      "value": 8,
+      "unit": "panes",
+      "source": "function 0x3fc340 (vm_pal_settings_dialog_pane_all)"
+    },
+    {
+      "name": "vm settings window width",
+      "group": "settings",
+      "value": 780,
+      "unit": "px",
+      "source": "function 0x3921e0 (vm_pal_machine_settings_window_constructor)"
+    },
+    {
+      "name": "vm settings window height",
+      "group": "settings",
+      "value": 540,
+      "unit": "px",
+      "source": "function 0x3921e0 (vm_pal_machine_settings_window_constructor)"
+    },
+    {
+      "name": "vm settings pane count",
+      "group": "settings",
+      "value": 5,
+      "unit": "panes",
+      "source": "function 0x38eff0 (vm_pal_machine_settings_window_pane_all)"
+    },
+    {
+      "name": "new vm dialog width",
+      "group": "dialogs",
+      "value": 480,
+      "unit": "px",
+      "source": "function 0x3c3e30 (vm_pal_new_machine_dialog_constructor)"
+    },
+    {
+      "name": "titlebar round button size",
+      "group": "style",
+      "value": 28,
+      "unit": "px",
+      "source": "gresource 0x5534e0 (style.css .vmpal-title-group button)"
+    },
+    {
+      "name": "titlebar separator height",
+      "group": "style",
+      "value": 16,
+      "unit": "px",
+      "source": "gresource 0x5534e0 (style.css .vmpal-title-separator)"
+    },
+    {
+      "name": "status dot diameter",
+      "group": "style",
+      "value": 9,
+      "unit": "px",
+      "source": "gresource 0x5534e0 (style.css .vmpal-row-dot)"
+    },
+    {
+      "name": "container dot diameter",
+      "group": "style",
+      "value": 7,
+      "unit": "px",
+      "source": "gresource 0x5534e0 (style.css .vmpal-container-dot)"
+    },
+    {
+      "name": "running green accent",
+      "group": "style",
+      "value": "#34c759",
+      "source": "gresource 0x5534e0 (style.css .vmpal-row-dot.on)"
+    },
+    {
+      "name": "linux guest orange tint",
+      "group": "style",
+      "value": "#ff9500",
+      "source": "gresource 0x5534e0 (style.css .vmpal-guest-linux)"
+    },
+    {
+      "name": "windows guest blue tint",
+      "group": "style",
+      "value": "#007aff",
+      "source": "gresource 0x5534e0 (style.css .vmpal-guest-windows)"
+    },
+    {
+      "name": "hub color palette count",
+      "group": "hub",
+      "value": 13,
+      "unit": "colors",
+      "source": "gresource 0x5534e0 (style.css row.vmpal-hub-*)"
+    },
+    {
+      "name": "min fixed display width",
+      "group": "display",
+      "value": 640,
+      "unit": "px",
+      "source": "usr/share/locale vmpal.mo"
+    },
+    {
+      "name": "min fixed display height",
+      "group": "display",
+      "value": 480,
+      "unit": "px",
+      "source": "usr/share/locale vmpal.mo"
+    },
+    {
+      "name": "max fixed display width",
+      "group": "display",
+      "value": 7680,
+      "unit": "px",
+      "source": "usr/share/locale vmpal.mo"
+    },
+    {
+      "name": "max fixed display height",
+      "group": "display",
+      "value": 4320,
+      "unit": "px",
+      "source": "usr/share/locale vmpal.mo"
+    },
+    {
+      "name": "display width alignment",
+      "group": "display",
+      "value": 8,
+      "unit": "px",
+      "source": "usr/share/locale vmpal.mo"
+    },
+    {
+      "name": "default display scale",
+      "group": "display",
+      "value": 2.0,
+      "source": "usr/share/vmpal/tools/linux/vmpal-tools.py (DEFAULT_SCALE)"
+    },
+    {
+      "name": "guest shared folders mount path",
+      "group": "sharing",
+      "value": "/media/VMPal",
+      "source": "usr/share/vmpal/tools/linux/vmpal-tools.py (SHARED_FOLDERS)"
+    },
+    {
+      "name": "guest tools vsock port",
+      "group": "guest tools",
+      "value": 51781,
+      "unit": "port",
+      "source": "usr/share/vmpal/tools/linux/vmpal-tools.py (PORT)"
+    },
+    {
+      "name": "guest tools mcp vsock port",
+      "group": "guest tools",
+      "value": 51782,
+      "unit": "port",
+      "source": "usr/share/vmpal/tools/linux/vmpal-tools.py (MCP_PORT)"
+    },
+    {
+      "name": "mcp frame limit",
+      "group": "ai agents",
+      "value": 1048576,
+      "unit": "bytes",
+      "source": "usr/share/vmpal/tools/linux/vmpal-tools.py (MCP_FRAME_LIMIT)"
+    },
+    {
+      "name": "mcp subcommand",
+      "group": "ai agents",
+      "value": "mcp",
+      "source": "function 0xef2e0 (vm_pal_coding_agent_set_up)"
+    },
+    {
+      "name": "supported coding agents count",
+      "group": "ai agents",
+      "value": 13,
+      "unit": "agents",
+      "source": "function 0xeff60 (vm_pal_coding_agent_all)"
+    },
+    {
+      "name": "mcp batch action max count",
+      "group": "ai agents",
+      "value": 50,
+      "unit": "actions",
+      "source": "function 0xe08c0 (vm_pal_agent_server_screen_tool at 0xe12e8)"
+    },
+    {
+      "name": "mcp aim text max length",
+      "group": "ai agents",
+      "value": 200,
+      "unit": "chars",
+      "source": "function 0xe08c0 (vm_pal_agent_server_screen_tool at 0xe2a12)"
+    },
+    {
+      "name": "mcp observe max wait",
+      "group": "ai agents",
+      "value": 300,
+      "unit": "s",
+      "source": "function 0xe08c0 (vm_pal_agent_server_screen_tool at 0xe2cef)"
+    },
+    {
+      "name": "max inline vm script size",
+      "group": "hub",
+      "value": 32000,
+      "unit": "bytes",
+      "source": "usr/share/locale vmpal.mo"
+    },
+    {
+      "name": "min unprivileged host forward port",
+      "group": "networking",
+      "value": 1024,
+      "unit": "port",
+      "source": "usr/share/locale vmpal.mo"
+    },
+    {
+      "name": "screenshot capture frame",
+      "group": "capture",
+      "value": 120,
+      "unit": "frames",
+      "estimated": true
+    }
+  ]
+}

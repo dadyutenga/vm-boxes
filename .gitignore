@@ -1,0 +1,4 @@
+/target/
+/shots/
+**/*.rs.bk
+*.swp
