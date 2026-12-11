@@ -33,6 +33,15 @@ pub struct VmRuntimeMeta {
 }
 
 fn find_binary(name: &str, preferred: &[&str]) -> Option<PathBuf> {
+    // When running inside a bundled AppImage, prefer bundled binaries in $APPDIR/usr/bin first.
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        if !appdir.is_empty() {
+            let bundled = PathBuf::from(&appdir).join("usr/bin").join(name);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+    }
     for p in preferred {
         let pb = PathBuf::from(p);
         if pb.is_file() {
@@ -1067,8 +1076,17 @@ fn detect_audio_driver() -> &'static str {
     }
 }
 
-/// Locates system OVMF UEFI firmware (code + writable vars template).
+/// Locates bundled or system OVMF UEFI firmware (code + writable vars template).
 fn find_ovmf_pair() -> Option<(PathBuf, PathBuf)> {
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        if !appdir.is_empty() {
+            let cp = PathBuf::from(&appdir).join("usr/share/qemu/ovmf/OVMF_CODE.fd");
+            let vp = PathBuf::from(&appdir).join("usr/share/qemu/ovmf/OVMF_VARS.fd");
+            if cp.is_file() && vp.is_file() {
+                return Some((cp, vp));
+            }
+        }
+    }
     let candidates = [
         (
             "/usr/share/edk2/ovmf/OVMF_CODE.fd",
@@ -1119,7 +1137,7 @@ pub fn build_qemu_args_with_mode(
 
     if caps.kvm_available {
         args.push("-machine".into());
-        args.push("q35,accel=kvm,hpet=off,vmport=off".into());
+        args.push("q35,accel=kvm,kernel_irqchip=on,hpet=off,vmport=off".into());
         args.push("-cpu".into());
         if vm.nested_virtualization {
             args.push("host".into());
@@ -1132,6 +1150,9 @@ pub fn build_qemu_args_with_mode(
         args.push("-cpu".into());
         args.push("max".into());
     }
+
+    args.push("-rtc".into());
+    args.push("base=utc,clock=host,driftfix=slew".into());
 
     args.push("-smp".into());
     args.push(vm.cpu_count.max(1).to_string());
@@ -1167,16 +1188,22 @@ pub fn build_qemu_args_with_mode(
         escape_qemu_opt(&qmp_path.to_string_lossy())
     ));
 
-    // High-performance VirtIO disk with IOThread + discard=unmap
+    // High-performance VirtIO disk with IOThread + writeback cache + threaded AIO + discard=unmap
     args.push("-object".into());
     args.push("iothread,id=io0".into());
     args.push("-drive".into());
     args.push(format!(
-        "id=disk0,file={},format=qcow2,if=none,discard=unmap,detect-zeroes=unmap",
+        "id=disk0,file={},format=qcow2,if=none,cache=writeback,aio=threads,discard=unmap,detect-zeroes=unmap",
         escape_qemu_opt(&vm.disk_path)
     ));
     args.push("-device".into());
     args.push("virtio-blk-pci,drive=disk0,iothread=io0,bootindex=1".into());
+
+    // Fast VirtIO entropy source prevents Linux boot/SSH/TLS stalls waiting for randomness
+    args.push("-object".into());
+    args.push("rng-random,id=rng0,filename=/dev/urandom".into());
+    args.push("-device".into());
+    args.push("virtio-rng-pci,rng=rng0".into());
 
     // Attached ISO image via VirtIO SCSI CD-ROM (bootindex=0 so installer ISO boots first)
     if !vm.iso_path.trim().is_empty() && Path::new(vm.iso_path.trim()).exists() {
@@ -2917,6 +2944,11 @@ pub fn container_exec(
     }
 }
 
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 /// Live VM state tracker used by the GUI to synchronize phases, runtime meta, and logs with runtime/*.json.
 pub struct VmRuntimeTracker {
     pub data_dir: PathBuf,
@@ -2924,6 +2956,8 @@ pub struct VmRuntimeTracker {
     pub metas: HashMap<String, VmRuntimeMeta>,
     pub logs: HashMap<String, Vec<String>>,
     pub console_tails: HashMap<String, String>,
+    log_stamps: HashMap<String, Option<(SystemTime, u64)>>,
+    console_stamps: HashMap<String, Option<(SystemTime, u64)>>,
     pub last_sync: Instant,
 }
 
@@ -2935,6 +2969,8 @@ impl VmRuntimeTracker {
             metas: HashMap::new(),
             logs: HashMap::new(),
             console_tails: HashMap::new(),
+            log_stamps: HashMap::new(),
+            console_stamps: HashMap::new(),
             last_sync: Instant::now() - Duration::from_secs(10),
         }
     }
@@ -2973,13 +3009,23 @@ impl VmRuntimeTracker {
                 };
                 self.phases.insert(vm.id.clone(), phase);
                 self.metas.insert(vm.id.clone(), meta);
-                let tail = read_vm_log_tail(&self.data_dir, &vm.id, 200);
-                if !tail.is_empty() {
-                    self.logs.insert(vm.id.clone(), tail);
+
+                let log_stamp = file_stamp(&vm_log_path(&self.data_dir, &vm.id));
+                if self.log_stamps.get(&vm.id).copied().flatten() != log_stamp {
+                    self.log_stamps.insert(vm.id.clone(), log_stamp);
+                    let tail = read_vm_log_tail(&self.data_dir, &vm.id, 200);
+                    if !tail.is_empty() {
+                        self.logs.insert(vm.id.clone(), tail);
+                    }
                 }
-                let console = console_read_tail(&self.data_dir, &vm.id, 4000);
-                if !console.is_empty() {
-                    self.console_tails.insert(vm.id.clone(), console);
+
+                let con_stamp = file_stamp(&console_log_path(&self.data_dir, &vm.id));
+                if self.console_stamps.get(&vm.id).copied().flatten() != con_stamp {
+                    self.console_stamps.insert(vm.id.clone(), con_stamp);
+                    let console = console_read_tail(&self.data_dir, &vm.id, 4000);
+                    if !console.is_empty() {
+                        self.console_tails.insert(vm.id.clone(), console);
+                    }
                 }
             } else {
                 self.metas.remove(&vm.id);

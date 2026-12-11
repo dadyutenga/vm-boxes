@@ -285,6 +285,16 @@ enum BgEvent {
         target: IsoPickTarget,
         path: Option<String>,
     },
+    VmDiskCreated {
+        vm_name: String,
+        result: Result<String, String>,
+    },
+    LocalIsosDiscovered {
+        isos: Vec<backend::LocalIsoInfo>,
+    },
+    CodingAgentsDetected {
+        agents: Vec<CodingAgentEntry>,
+    },
 }
 
 struct EmptyStateSpec<'a> {
@@ -298,6 +308,7 @@ struct NewVmDraft {
     name: String,
     guest: GuestOs,
     iso_path: String,
+    iso_size_cache: (String, Option<u64>),
     account_user: String,
     cpu_count: u32,
     memory_mb: u32,
@@ -315,6 +326,7 @@ impl NewVmDraft {
             name: "Linux VM".to_string(),
             guest,
             iso_path: String::new(),
+            iso_size_cache: (String::new(), None),
             account_user: "developer".to_string(),
             cpu_count: c.min(host_cpus.max(1)),
             memory_mb: r.min(host_ram_mb.max(1024) as u32),
@@ -469,12 +481,16 @@ pub struct VmStudioApp {
 
     // Agents state, discovered ISOs & app logs
     coding_agents: Vec<CodingAgentEntry>,
+    coding_agents_in_flight: bool,
     recent_activity: Vec<AgentActivityEvent>,
     last_activity_poll: Instant,
     last_activity_stamp: Option<(SystemTime, u64)>,
     local_isos: Vec<backend::LocalIsoInfo>,
+    local_isos_in_flight: bool,
+    initial_bg_scans_triggered: bool,
     app_log_lines: Vec<String>,
     app_log_stamp: Option<(SystemTime, u64)>,
+    last_app_log_poll: Instant,
     app_log_filter: AppLogFilter,
 
     // Toast feedback
@@ -513,10 +529,10 @@ impl VmStudioApp {
         let last_library_mtime = backend::library_mtime(&caps.data_dir);
         let selected_vm_id = store.vms.first().map(|v| v.id.clone());
         let selected_script_id = store.scripts.first().map(|s| s.id.clone());
-        let coding_agents = agents::detect_coding_agents(&caps.exe_path);
+        let coding_agents = Vec::new();
         let recent_activity = backend::load_recent_activity(&caps.data_dir, 25);
         let last_activity_stamp = backend::activity_file_stamp(&caps.data_dir);
-        let local_isos = backend::discover_local_isos(&caps.data_dir);
+        let local_isos = Vec::new();
         let cached_palette = if store.dark_mode {
             Palette::dark()
         } else {
@@ -619,12 +635,16 @@ impl VmStudioApp {
             hub_editing: false,
             selected_script_id,
             coding_agents,
+            coding_agents_in_flight: false,
             recent_activity,
             last_activity_poll: Instant::now(),
             last_activity_stamp,
             local_isos,
+            local_isos_in_flight: false,
+            initial_bg_scans_triggered: false,
             app_log_lines,
             app_log_stamp,
+            last_app_log_poll: Instant::now(),
             app_log_filter: AppLogFilter::All,
             toast: None,
             screenshot_path,
@@ -1113,8 +1133,50 @@ impl VmStudioApp {
                         }
                     }
                 }
+                BgEvent::VmDiskCreated { vm_name, result } => {
+                    self.busy_status = None;
+                    match result {
+                        Ok(_) => self.set_toast(format!("Created VM \"{}\".", vm_name), false),
+                        Err(e) => self.set_toast(
+                            format!("VM \"{}\" created (disk deferred: {})", vm_name, e),
+                            true,
+                        ),
+                    }
+                }
+                BgEvent::LocalIsosDiscovered { isos } => {
+                    self.local_isos_in_flight = false;
+                    self.local_isos = isos;
+                }
+                BgEvent::CodingAgentsDetected { agents } => {
+                    self.coding_agents_in_flight = false;
+                    self.coding_agents = agents;
+                }
             }
         }
+    }
+
+    fn refresh_local_isos_async(&mut self, ctx: &egui::Context) {
+        if self.local_isos_in_flight {
+            return;
+        }
+        self.local_isos_in_flight = true;
+        let data_dir = self.caps.data_dir.clone();
+        self.spawn_bg(ctx, move |tx| {
+            let isos = backend::discover_local_isos(&data_dir);
+            let _ = tx.send(BgEvent::LocalIsosDiscovered { isos });
+        });
+    }
+
+    fn refresh_coding_agents_async(&mut self, ctx: &egui::Context) {
+        if self.coding_agents_in_flight {
+            return;
+        }
+        self.coding_agents_in_flight = true;
+        let exe_path = self.caps.exe_path.clone();
+        self.spawn_bg(ctx, move |tx| {
+            let agents = agents::detect_coding_agents(&exe_path);
+            let _ = tx.send(BgEvent::CodingAgentsDetected { agents });
+        });
     }
 
     fn poll_external_changes(&mut self) {
@@ -4997,13 +5059,9 @@ impl VmStudioApp {
                                         if resp.clicked() {
                                             self.app_settings_pane = pane;
                                             if pane == AppSettingsPane::AiAgents {
-                                                self.coding_agents = agents::detect_coding_agents(
-                                                    &self.caps.exe_path,
-                                                );
+                                                self.refresh_coding_agents_async(ctx);
                                             } else if pane == AppSettingsPane::BaseOs {
-                                                self.local_isos = backend::discover_local_isos(
-                                                    &self.caps.data_dir,
-                                                );
+                                                self.refresh_local_isos_async(ctx);
                                             } else if pane == AppSettingsPane::Logs {
                                                 self.app_log_lines = backend::read_app_log_tail(
                                                     &self.caps.data_dir,
@@ -5282,7 +5340,7 @@ impl VmStudioApp {
                     self.pick_iso_async(ctx, IsoPickTarget::BaseOs);
                 }
                 if ui.button("Rescan Downloads").clicked() {
-                    self.local_isos = backend::discover_local_isos(&self.caps.data_dir);
+                    self.refresh_local_isos_async(ctx);
                 }
             });
         });
@@ -5648,10 +5706,13 @@ impl VmStudioApp {
     }
 
     fn draw_settings_logs_pane(&mut self, ctx: &egui::Context, ui: &mut Ui, p: Palette) {
-        let cur_stamp = backend::app_log_stamp(&self.caps.data_dir);
-        if cur_stamp != self.app_log_stamp {
-            self.app_log_stamp = cur_stamp;
-            self.app_log_lines = backend::read_app_log_tail(&self.caps.data_dir, 400);
+        if self.last_app_log_poll.elapsed() >= Duration::from_millis(750) {
+            self.last_app_log_poll = Instant::now();
+            let cur_stamp = backend::app_log_stamp(&self.caps.data_dir);
+            if cur_stamp != self.app_log_stamp {
+                self.app_log_stamp = cur_stamp;
+                self.app_log_lines = backend::read_app_log_tail(&self.caps.data_dir, 400);
+            }
         }
 
         ui.horizontal(|ui| {
@@ -6632,10 +6693,15 @@ impl VmStudioApp {
                                         },
                                     );
                                 });
-                                if !self.new_vm.iso_path.trim().is_empty() {
-                                    if let Some(sz) =
-                                        backend::disk_file_size(self.new_vm.iso_path.trim())
-                                    {
+                                let iso_trimmed = self.new_vm.iso_path.trim();
+                                if !iso_trimmed.is_empty() {
+                                    if self.new_vm.iso_size_cache.0 != iso_trimmed {
+                                        self.new_vm.iso_size_cache = (
+                                            iso_trimmed.to_string(),
+                                            backend::disk_file_size(iso_trimmed),
+                                        );
+                                    }
+                                    if let Some(sz) = self.new_vm.iso_size_cache.1 {
                                         ui.label(
                                             egui::RichText::new(format!(
                                                 "ISO ready ({}) — VM will boot directly from this image.",
@@ -6854,14 +6920,17 @@ impl VmStudioApp {
                     last_started_at: None,
                 };
 
-                if let Err(e) = backend::create_disk_image(&self.caps, &vm) {
-                    self.set_toast(format!("VM created (disk deferred: {})", e), true);
-                } else {
-                    self.set_toast(format!("Created VM \"{}\".", name), false);
-                }
+                let caps = self.caps.clone();
+                let vm_for_disk = vm.clone();
+                let vm_name = name.clone();
+                self.busy_status = Some(format!("Creating disk for \"{}\"…", name));
                 self.store.vms.push(vm);
                 self.selected_vm_id = Some(id);
                 self.persist();
+                self.spawn_bg(ctx, move |tx| {
+                    let result = backend::create_disk_image(&caps, &vm_for_disk);
+                    let _ = tx.send(BgEvent::VmDiskCreated { vm_name, result });
+                });
                 open = false;
             }
         }
@@ -7353,6 +7422,12 @@ impl eframe::App for VmStudioApp {
         self.handle_screenshot_mode(ctx);
         if self.screenshot_done {
             return;
+        }
+
+        if !self.initial_bg_scans_triggered {
+            self.initial_bg_scans_triggered = true;
+            self.refresh_coding_agents_async(ctx);
+            self.refresh_local_isos_async(ctx);
         }
 
         self.drain_bg_events(ctx);
