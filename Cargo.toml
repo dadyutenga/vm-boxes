@@ -1,8 +1,9 @@
 [package]
-name = "vm-deck"
+name = "vm-studio"
 version = "0.1.0"
 edition = "2021"
-description = "Desktop virtualization and isolated sandbox control center"
+license = "MIT"
+description = "Desktop virtualization, containers, scripts, remote SSH, and MCP AI agent control powered by QEMU/KVM"
 
 [dependencies]
 eframe = "0.31.1"

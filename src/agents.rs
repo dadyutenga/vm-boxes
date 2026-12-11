@@ -1,4 +1,4 @@
-use crate::backend;
+use crate::backend::{self, HubScriptTarget};
 use crate::models::{
     AgentActivityEvent, DisplaySizing, GuestOs, HostCapabilities, HostScriptsPolicy, LibraryStore,
     PortForward, VmConfig, VmSnapshot,
@@ -28,10 +28,8 @@ pub enum AgentInstallStatus {
 
 #[derive(Debug, Clone)]
 pub struct CodingAgentEntry {
-    pub id: &'static str,
     pub name: &'static str,
     pub config_path: PathBuf,
-    pub detect_dir: PathBuf,
     pub format: AgentConfigFormat,
     pub status: AgentInstallStatus,
 }
@@ -49,96 +47,83 @@ pub fn detect_coding_agents(exe_path: &Path) -> Vec<CodingAgentEntry> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| home.join(".copilot"));
 
-    let specs: Vec<(&'static str, &'static str, PathBuf, PathBuf, AgentConfigFormat)> = vec![
+    let specs: Vec<(&'static str, PathBuf, Vec<PathBuf>, AgentConfigFormat)> = vec![
         (
-            "claude-code",
             "Claude Code",
             home.join(".claude.json"),
-            home.join(".claude"),
+            vec![home.join(".claude")],
             AgentConfigFormat::JsonMcpServers,
         ),
         (
-            "codex",
             "Codex",
             codex_home.join("config.toml"),
-            codex_home.clone(),
+            vec![codex_home.clone()],
             AgentConfigFormat::TomlMcpServers,
         ),
         (
-            "antigravity",
             "Antigravity",
             home.join(".gemini/antigravity/mcp_config.json"),
-            home.join(".gemini"),
+            vec![home.join(".gemini")],
             AgentConfigFormat::JsonMcpServers,
         ),
         (
-            "cursor",
             "Cursor",
             home.join(".cursor/mcp.json"),
-            home.join(".cursor"),
+            vec![home.join(".cursor")],
             AgentConfigFormat::JsonMcpServers,
         ),
         (
-            "vscode-copilot",
             "VS Code (GitHub Copilot)",
             config_home.join("Code/User/mcp.json"),
-            config_home.join("Code"),
+            vec![config_home.join("Code")],
             AgentConfigFormat::JsonServers,
         ),
         (
-            "grok-build",
             "Grok Build",
             home.join(".grok/mcp_config.json"),
-            home.join(".grok"),
+            vec![home.join(".grok")],
             AgentConfigFormat::JsonMcpServers,
         ),
         (
-            "cline",
             "Cline",
             home.join(".cline/data/settings/cline_mcp_settings.json"),
-            home.join(".cline"),
+            vec![home.join(".cline")],
             AgentConfigFormat::JsonMcpServers,
         ),
         (
-            "opencode",
             "OpenCode",
             config_home.join("opencode/opencode.json"),
-            home.join(".opencode"),
+            vec![config_home.join("opencode"), home.join(".opencode")],
             AgentConfigFormat::JsonLocalMcp,
         ),
         (
-            "kilo-code",
             "Kilo Code",
             config_home.join("kilo/kilo.json"),
-            config_home.join("kilo"),
+            vec![config_home.join("kilo")],
             AgentConfigFormat::JsonLocalMcp,
         ),
         (
-            "kiro",
             "Kiro",
             home.join(".kiro/settings/mcp.json"),
-            home.join(".kiro"),
+            vec![home.join(".kiro")],
             AgentConfigFormat::JsonMcpServers,
         ),
         (
-            "copilot-cli",
             "GitHub Copilot CLI",
             copilot_home.join("mcp-config.json"),
-            copilot_home.clone(),
+            vec![copilot_home.clone()],
             AgentConfigFormat::JsonMcpServers,
         ),
         (
-            "factory-droid",
             "Factory Droid",
             home.join(".factory/mcp.json"),
-            home.join(".factory"),
+            vec![home.join(".factory")],
             AgentConfigFormat::JsonMcpServers,
         ),
         (
-            "augment-code",
             "Augment Code",
             home.join(".augment/settings.json"),
-            home.join(".augment"),
+            vec![home.join(".augment")],
             AgentConfigFormat::JsonMcpServers,
         ),
     ];
@@ -147,13 +132,11 @@ pub fn detect_coding_agents(exe_path: &Path) -> Vec<CodingAgentEntry> {
 
     specs
         .into_iter()
-        .map(|(id, name, config_path, detect_dir, format)| {
-            let status = inspect_agent_status(&config_path, &detect_dir, format, &exe_str);
+        .map(|(name, config_path, detect_dirs, format)| {
+            let status = inspect_agent_status(&config_path, &detect_dirs, format, &exe_str);
             CodingAgentEntry {
-                id,
                 name,
                 config_path,
-                detect_dir,
                 format,
                 status,
             }
@@ -163,11 +146,11 @@ pub fn detect_coding_agents(exe_path: &Path) -> Vec<CodingAgentEntry> {
 
 fn inspect_agent_status(
     config_path: &Path,
-    detect_dir: &Path,
+    detect_dirs: &[PathBuf],
     format: AgentConfigFormat,
     exe_str: &str,
 ) -> AgentInstallStatus {
-    let installed = detect_dir.exists() || config_path.exists();
+    let installed = config_path.exists() || detect_dirs.iter().any(|d| d.exists());
     if !installed {
         return AgentInstallStatus::NotFound;
     }
@@ -176,15 +159,7 @@ fn inspect_agent_status(
     };
     match format {
         AgentConfigFormat::TomlMcpServers => {
-            let header = format!("[mcp_servers.{}]", TOML_KEY);
-            if !raw.contains(&header) {
-                return AgentInstallStatus::Available;
-            }
-            if raw.contains(exe_str) {
-                AgentInstallStatus::Added
-            } else {
-                AgentInstallStatus::Outdated
-            }
+            inspect_toml_server_status(&raw, &format!("mcp_servers.{}", TOML_KEY), exe_str)
         }
         AgentConfigFormat::JsonMcpServers
         | AgentConfigFormat::JsonServers
@@ -215,6 +190,47 @@ fn inspect_agent_status(
                 AgentInstallStatus::Outdated
             }
         }
+    }
+}
+
+/// Inspects only the target `[table]` section in a TOML file for `command = "<exe>"`.
+fn inspect_toml_server_status(raw: &str, table: &str, exe_str: &str) -> AgentInstallStatus {
+    let target_header = format!("[{}]", table);
+    let mut in_section = false;
+    let mut found_section = false;
+    let escaped = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
+
+    for line in raw.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            if code == target_header {
+                in_section = true;
+                found_section = true;
+            } else {
+                in_section = false;
+            }
+            continue;
+        }
+        if in_section {
+            if let Some(rest) = code.strip_prefix("command") {
+                let rest = rest.trim();
+                if let Some(val) = rest.strip_prefix('=') {
+                    let val = val.trim();
+                    let quoted = format!("\"{}\"", escaped);
+                    let single_quoted = format!("'{}'", exe_str);
+                    if val == quoted || val == single_quoted {
+                        return AgentInstallStatus::Added;
+                    }
+                    return AgentInstallStatus::Outdated;
+                }
+            }
+        }
+    }
+
+    if found_section {
+        AgentInstallStatus::Outdated
+    } else {
+        AgentInstallStatus::Available
     }
 }
 
@@ -252,8 +268,9 @@ pub fn install_coding_agent(agent: &CodingAgentEntry, exe_path: &Path) -> Result
                 if raw.trim().is_empty() {
                     json!({})
                 } else {
-                    serde_json::from_str::<Value>(&raw)
-                        .map_err(|_| format!("{} isn't a valid JSON object.", agent.config_path.display()))?
+                    serde_json::from_str::<Value>(&raw).map_err(|_| {
+                        format!("{} isn't a valid JSON object.", agent.config_path.display())
+                    })?
                 }
             } else {
                 json!({})
@@ -300,7 +317,13 @@ pub fn remove_coding_agent(agent: &CodingAgentEntry) -> Result<(), String> {
     match agent.format {
         AgentConfigFormat::TomlMcpServers => {
             let cleaned = remove_toml_table(&raw, &format!("mcp_servers.{}", TOML_KEY));
-            fs::write(&agent.config_path, cleaned).map_err(|e| e.to_string())
+            let trimmed = cleaned.trim_end();
+            let final_out = if trimmed.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", trimmed)
+            };
+            fs::write(&agent.config_path, final_out).map_err(|e| e.to_string())
         }
         AgentConfigFormat::JsonMcpServers
         | AgentConfigFormat::JsonServers
@@ -327,9 +350,9 @@ fn remove_toml_table(text: &str, table: &str) -> String {
     let mut out = Vec::new();
     let mut skipping = false;
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            skipping = trimmed == exact || trimmed.starts_with(&prefix);
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            skipping = code == exact || code.starts_with(&prefix);
         }
         if !skipping {
             out.push(line);
@@ -341,6 +364,60 @@ fn remove_toml_table(text: &str, table: &str) -> String {
 // ============================================================================
 // REAL MCP JSON-RPC 2.0 SERVER OVER STDIO
 // ============================================================================
+
+pub fn handle_mcp_request(caps: &HostCapabilities, req: &Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Per JSON-RPC 2.0, any request without an `id` is a notification and must receive no response
+    let req_id = id?;
+
+    let response = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "vm-studio",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "tools": mcp_tool_definitions() }
+        }),
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let result = dispatch_mcp_tool(caps, "mcp", tool_name, &args);
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": result
+            })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+        }),
+    };
+
+    Some(response)
+}
 
 pub fn serve_mcp() -> i32 {
     let caps = backend::detect_host_capabilities();
@@ -365,60 +442,10 @@ pub fn serve_mcp() -> i32 {
             continue;
         };
 
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-
-        // JSON-RPC notifications have no id and expect no response
-        if id.is_none() && method.starts_with("notifications/") {
-            continue;
+        if let Some(response) = handle_mcp_request(&caps, &req) {
+            let _ = writeln!(out, "{}", response);
+            let _ = out.flush();
         }
-
-        let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id.unwrap_or(Value::Null),
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "vm-studio",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }
-            }),
-            "ping" => json!({
-                "jsonrpc": "2.0",
-                "id": id.unwrap_or(Value::Null),
-                "result": {}
-            }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id.unwrap_or(Value::Null),
-                "result": { "tools": mcp_tool_definitions() }
-            }),
-            "tools/call" => {
-                let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let result = dispatch_mcp_tool(&caps, "mcp", tool_name, &args);
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id.unwrap_or(Value::Null),
-                    "result": result
-                })
-            }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id.unwrap_or(Value::Null),
-                "error": { "code": -32601, "message": format!("Method not found: {}", method) }
-            }),
-        };
-
-        let _ = writeln!(out, "{}", response);
-        let _ = out.flush();
     }
     0
 }
@@ -426,12 +453,12 @@ pub fn serve_mcp() -> i32 {
 fn mcp_tool_definitions() -> Value {
     json!([
         {
-            "name": "vmpal_list_vms",
+            "name": "vmstudio_list_vms",
             "description": "List all virtual machines in the library with their state, CPU, memory, disk, SSH port, and agent control setting.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
-            "name": "vmpal_get_vm",
+            "name": "vmstudio_get_vm",
             "description": "Get full configuration, runtime status, snapshots, shared folders, and port forwards for a virtual machine by name or ID.",
             "inputSchema": {
                 "type": "object",
@@ -440,7 +467,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_create_vm",
+            "name": "vmstudio_create_vm",
             "description": "Create a new virtual machine with a real qcow2 disk image and agent control enabled.",
             "inputSchema": {
                 "type": "object",
@@ -457,8 +484,8 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_update_vm",
-            "description": "Update a VM's hardware settings or toggle agent control.",
+            "name": "vmstudio_update_vm",
+            "description": "Update a VM's hardware settings, grow its disk (when stopped), or toggle agent control.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -474,7 +501,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_start_vm",
+            "name": "vmstudio_start_vm",
             "description": "Start a virtual machine with QEMU/KVM, QMP control socket, and SSH port forwarding.",
             "inputSchema": {
                 "type": "object",
@@ -486,7 +513,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_stop_vm",
+            "name": "vmstudio_stop_vm",
             "description": "Shut down or force-stop a running virtual machine.",
             "inputSchema": {
                 "type": "object",
@@ -498,7 +525,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_pause_vm",
+            "name": "vmstudio_pause_vm",
             "description": "Pause execution of a running VM via QMP.",
             "inputSchema": {
                 "type": "object",
@@ -507,8 +534,8 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_suspend_vm",
-            "description": "Suspend a running VM to disk (saves RAM & device state to state.qemu so starting resumes right where it left off).",
+            "name": "vmstudio_suspend_vm",
+            "description": "Suspend a running VM to disk (saves RAM & device state so starting resumes right where it left off).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "vm": { "type": "string" } },
@@ -516,7 +543,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_clone_vm",
+            "name": "vmstudio_clone_vm",
             "description": "Clone a stopped virtual machine and its qcow2 disk image.",
             "inputSchema": {
                 "type": "object",
@@ -528,7 +555,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_restart_vm",
+            "name": "vmstudio_restart_vm",
             "description": "Restart or resume a running VM via QMP.",
             "inputSchema": {
                 "type": "object",
@@ -537,8 +564,8 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_delete_vm",
-            "description": "Stop and remove a VM from the library.",
+            "name": "vmstudio_delete_vm",
+            "description": "Stop and remove a VM from the library along with its disk and runtime files.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "vm": { "type": "string" } },
@@ -546,7 +573,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_status",
+            "name": "vmstudio_status",
             "description": "Check whether a VM is running, QMP reachable, and ready for agent commands.",
             "inputSchema": {
                 "type": "object",
@@ -555,7 +582,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_exec",
+            "name": "vmstudio_exec",
             "description": "Run a shell command inside a running virtual machine (requires agent control enabled on the VM).",
             "inputSchema": {
                 "type": "object",
@@ -568,7 +595,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_screenshot",
+            "name": "vmstudio_screenshot",
             "description": "Capture the live framebuffer of a running VM via QMP screendump as a PNG image.",
             "inputSchema": {
                 "type": "object",
@@ -577,8 +604,8 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_type_text",
-            "description": "Type ASCII text directly into a running VM keyboard via QMP send-key (works immediately on fresh Linux ISO boots, login prompts, and desktops).",
+            "name": "vmstudio_type_text",
+            "description": "Type ASCII text directly into a running VM keyboard via QMP send-key.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -590,7 +617,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_console_read",
+            "name": "vmstudio_console_read",
             "description": "Read recent output from a VM's serial console log.",
             "inputSchema": {
                 "type": "object",
@@ -602,7 +629,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_console_write",
+            "name": "vmstudio_console_write",
             "description": "Write input text directly to a running VM's serial console socket.",
             "inputSchema": {
                 "type": "object",
@@ -614,7 +641,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_key",
+            "name": "vmstudio_key",
             "description": "Send QEMU qcode key events (e.g. [\"ret\"], [\"ctrl\", \"c\"]) to a running VM.",
             "inputSchema": {
                 "type": "object",
@@ -626,22 +653,22 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_mouse_button",
-            "description": "Move pointer and optionally click inside a running VM.",
+            "name": "vmstudio_mouse_button",
+            "description": "Move pointer and optionally click inside a running VM using screenshot pixel coordinates (x, y).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "vm": { "type": "string" },
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" },
+                    "x": { "type": "integer", "description": "Horizontal coordinate in screenshot pixels" },
+                    "y": { "type": "integer", "description": "Vertical coordinate in screenshot pixels" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] }
                 },
                 "required": ["vm", "x", "y"]
             }
         },
         {
-            "name": "vmpal_act",
-            "description": "Execute a batch of 1 to 50 screen input actions (key, left_click, right_click, middle_click, move) in a running VM.",
+            "name": "vmstudio_act",
+            "description": "Execute a batch of 1 to 50 screen input actions (key, left_click, right_click, middle_click, move) in a running VM using screenshot pixel coordinates.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -657,8 +684,8 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_send_files",
-            "description": "Copy host files into a VM's shared folder (/media/VMPal).",
+            "name": "vmstudio_send_files",
+            "description": "Copy host files into a VM's shared folder (/media/VMStudio).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -669,7 +696,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_snapshots",
+            "name": "vmstudio_snapshots",
             "description": "List snapshots of a virtual machine.",
             "inputSchema": {
                 "type": "object",
@@ -678,7 +705,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_take_snapshot",
+            "name": "vmstudio_take_snapshot",
             "description": "Take a qcow2/QMP snapshot of a virtual machine.",
             "inputSchema": {
                 "type": "object",
@@ -690,7 +717,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_revert_snapshot",
+            "name": "vmstudio_revert_snapshot",
             "description": "Revert a virtual machine to a saved snapshot.",
             "inputSchema": {
                 "type": "object",
@@ -702,13 +729,13 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_list_containers",
+            "name": "vmstudio_list_containers",
             "description": "List Docker/Podman containers on this host.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
-            "name": "vmpal_run_container",
-            "description": "Run a container from an image (e.g. nginx, alpine, python:3.12-slim).",
+            "name": "vmstudio_run_container",
+            "description": "Run a container from an image (e.g. nginx, alpine, python:3.12-slim) respecting configured CPU/memory limits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -721,7 +748,7 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_container_exec",
+            "name": "vmstudio_container_exec",
             "description": "Run a command inside a running container.",
             "inputSchema": {
                 "type": "object",
@@ -733,13 +760,13 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "vmpal_list_scripts",
+            "name": "vmstudio_list_scripts",
             "description": "List saved Hub scripts and their target machines.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
-            "name": "vmpal_run_script",
-            "description": "Run a Hub script on its configured target (respecting host script permissions).",
+            "name": "vmstudio_run_script",
+            "description": "Run a Hub script on its configured target (respecting host script policy and VM agent control permissions).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "script": { "type": "string" } },
@@ -755,14 +782,6 @@ fn find_vm_index(store: &LibraryStore, query: &str) -> Option<usize> {
         .vms
         .iter()
         .position(|v| v.id.to_lowercase() == q || v.name.to_lowercase() == q)
-}
-
-fn next_free_ssh_port(store: &LibraryStore) -> u16 {
-    let mut port = 2222u16;
-    while store.vms.iter().any(|v| v.ssh_host_port == port) {
-        port = port.saturating_add(1);
-    }
-    port
 }
 
 fn mcp_text(text: String, is_error: bool) -> Value {
@@ -799,23 +818,25 @@ pub fn dispatch_mcp_tool(
     raw_tool: &str,
     args: &Value,
 ) -> Value {
-    // Normalize aliases (accept both vm_* and vmpal_*)
+    // Normalize convenient short aliases (vm_* -> vmstudio_*)
     let tool = match raw_tool {
-        "vm_list" => "vmpal_list_vms",
-        "vm_get" => "vmpal_get_vm",
-        "vm_create" => "vmpal_create_vm",
-        "vm_update" => "vmpal_update_vm",
-        "vm_start" => "vmpal_start_vm",
-        "vm_stop" => "vmpal_stop_vm",
-        "vm_pause" => "vmpal_pause_vm",
-        "vm_restart" => "vmpal_restart_vm",
-        "vm_delete" => "vmpal_delete_vm",
-        "vm_status" => "vmpal_status",
-        "vm_exec" => "vmpal_exec",
-        "vm_screenshot" => "vmpal_screenshot",
-        "vm_snapshots" => "vmpal_snapshots",
-        "vm_take_snapshot" => "vmpal_take_snapshot",
-        "vm_revert_snapshot" => "vmpal_revert_snapshot",
+        "vm_list" => "vmstudio_list_vms",
+        "vm_get" => "vmstudio_get_vm",
+        "vm_create" => "vmstudio_create_vm",
+        "vm_update" => "vmstudio_update_vm",
+        "vm_start" => "vmstudio_start_vm",
+        "vm_stop" => "vmstudio_stop_vm",
+        "vm_pause" => "vmstudio_pause_vm",
+        "vm_suspend" => "vmstudio_suspend_vm",
+        "vm_clone" => "vmstudio_clone_vm",
+        "vm_restart" => "vmstudio_restart_vm",
+        "vm_delete" => "vmstudio_delete_vm",
+        "vm_status" => "vmstudio_status",
+        "vm_exec" => "vmstudio_exec",
+        "vm_screenshot" => "vmstudio_screenshot",
+        "vm_snapshots" => "vmstudio_snapshots",
+        "vm_take_snapshot" => "vmstudio_take_snapshot",
+        "vm_revert_snapshot" => "vmstudio_revert_snapshot",
         other => other,
     };
 
@@ -828,7 +849,7 @@ pub fn dispatch_mcp_tool(
     }
 
     match tool {
-        "vmpal_list_vms" => {
+        "vmstudio_list_vms" => {
             let items: Vec<Value> = store
                 .vms
                 .iter()
@@ -837,6 +858,7 @@ pub fn dispatch_mcp_tool(
                     let status = match &meta {
                         Some(m) if m.paused => "paused",
                         Some(_) => "running",
+                        None if backend::has_suspended_state(&caps.data_dir, &vm.id) => "suspended",
                         None => "stopped",
                     };
                     json!({
@@ -865,7 +887,7 @@ pub fn dispatch_mcp_tool(
             mcp_text(serde_json::to_string_pretty(&items).unwrap_or_default(), false)
         }
 
-        "vmpal_get_vm" => {
+        "vmstudio_get_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -875,13 +897,14 @@ pub fn dispatch_mcp_tool(
             let out = json!({
                 "vm": vm,
                 "runtime": meta,
+                "suspended": backend::has_suspended_state(&caps.data_dir, &vm.id),
                 "disk_exists": Path::new(&vm.disk_path).exists()
             });
             log_agent_event(caps, source, tool, &vm.name, true, "Read VM details");
             mcp_text(serde_json::to_string_pretty(&out).unwrap_or_default(), false)
         }
 
-        "vmpal_create_vm" => {
+        "vmstudio_create_vm" => {
             let name = args
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -937,7 +960,11 @@ pub fn dispatch_mcp_tool(
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .collect();
-            let id = format!("vm-{}-{}", slug.trim_matches('-'), &Uuid::new_v4().to_string()[..6]);
+            let id = format!(
+                "vm-{}-{}",
+                slug.trim_matches('-'),
+                &Uuid::new_v4().to_string()[..6]
+            );
             let loc = store
                 .locations
                 .first()
@@ -947,7 +974,7 @@ pub fn dispatch_mcp_tool(
                 .join(format!("{}.qcow2", id))
                 .to_string_lossy()
                 .to_string();
-            let ssh_port = next_free_ssh_port(&store);
+            let ssh_port = backend::next_free_ssh_port(&store.vms);
 
             let vm = VmConfig {
                 id: id.clone(),
@@ -964,15 +991,11 @@ pub fn dispatch_mcp_tool(
                 speakers_enabled: true,
                 microphone_enabled: false,
                 network_enabled: true,
-                clipboard_enabled: true,
-                drag_and_drop_enabled: true,
                 terminal_only: guest == GuestOs::AlpineLinux || guest == GuestOs::UbuntuServer,
                 display_sizing: DisplaySizing::MatchWindow,
-                display_width: 1440,
-                display_height: 900,
-                display_scale: 2.0,
+                display_width: 1280,
+                display_height: 800,
                 account_user: "agent".to_string(),
-                account_password_saved: true,
                 ssh_host_port: ssh_port,
                 agent_control_enabled: agent_control,
                 shared_folders: vec![],
@@ -1013,20 +1036,31 @@ pub fn dispatch_mcp_tool(
             )
         }
 
-        "vmpal_update_vm" => {
+        "vmstudio_update_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
             };
+            let mut resize_note = String::new();
+            if let Some(d) = args.get("disk_gb").and_then(|v| v.as_u64()) {
+                let target_gb = (d as u32).clamp(4, 256);
+                let vm_snapshot = store.vms[idx].clone();
+                if target_gb != vm_snapshot.disk_limit_gb {
+                    match backend::resize_disk_image(caps, &vm_snapshot, target_gb) {
+                        Ok(msg) => {
+                            store.vms[idx].disk_limit_gb = target_gb;
+                            resize_note = format!(" {}", msg);
+                        }
+                        Err(e) => return mcp_text(e, true),
+                    }
+                }
+            }
             let vm = &mut store.vms[idx];
             if let Some(c) = args.get("cpus").and_then(|v| v.as_u64()) {
                 vm.cpu_count = (c as u32).clamp(1, caps.host_cpus.max(1));
             }
             if let Some(m) = args.get("memory_mb").and_then(|v| v.as_u64()) {
                 vm.memory_mb = (m as u32).clamp(512, caps.host_ram_total_mb.max(1024) as u32);
-            }
-            if let Some(d) = args.get("disk_gb").and_then(|v| v.as_u64()) {
-                vm.disk_limit_gb = (d as u32).clamp(4, 256);
             }
             if let Some(ac) = args.get("agent_control").and_then(|v| v.as_bool()) {
                 vm.agent_control_enabled = ac;
@@ -1040,10 +1074,10 @@ pub fn dispatch_mcp_tool(
             let name = vm.name.clone();
             let _ = backend::save_library(&caps.data_dir, &store);
             log_agent_event(caps, source, tool, &name, true, "Updated VM settings");
-            mcp_text(format!("Updated VM \"{}\".", name), false)
+            mcp_text(format!("Updated VM \"{}\".{}", name, resize_note), false)
         }
 
-        "vmpal_start_vm" => {
+        "vmstudio_start_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1074,7 +1108,7 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_stop_vm" => {
+        "vmstudio_stop_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1093,7 +1127,7 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_pause_vm" => {
+        "vmstudio_pause_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1108,7 +1142,7 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_suspend_vm" => {
+        "vmstudio_suspend_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1126,7 +1160,7 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_clone_vm" => {
+        "vmstudio_clone_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1143,7 +1177,12 @@ pub fn dispatch_mcp_tool(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("{} Clone", orig.name));
-            clone.ssh_host_port = next_free_ssh_port(&store);
+            clone.ssh_host_port = backend::next_free_ssh_port(&store.vms);
+            for pf in &mut clone.port_forwards {
+                if pf.guest_port == 22 {
+                    pf.host_port = clone.ssh_host_port;
+                }
+            }
             clone.disk_path = Path::new(&clone.location)
                 .join(format!("{}.qcow2", clone.id))
                 .to_string_lossy()
@@ -1161,7 +1200,7 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_restart_vm" => {
+        "vmstudio_restart_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1187,19 +1226,27 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_delete_vm" => {
+        "vmstudio_delete_vm" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
             };
             let vm = store.vms.remove(idx);
-            let _ = backend::stop_vm_process(caps, &vm.id, true);
+            let cleanup = backend::delete_vm_files(caps, &vm);
             let _ = backend::save_library(&caps.data_dir, &store);
-            log_agent_event(caps, source, tool, &vm.name, true, "Removed VM");
-            mcp_text(format!("Deleted VM \"{}\".", vm.name), false)
+            match cleanup {
+                Ok(msg) => {
+                    log_agent_event(caps, source, tool, &vm.name, true, &msg);
+                    mcp_text(msg, false)
+                }
+                Err(e) => {
+                    log_agent_event(caps, source, tool, &vm.name, false, &e);
+                    mcp_text(e, true)
+                }
+            }
         }
 
-        "vmpal_status" => {
+        "vmstudio_status" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1208,7 +1255,9 @@ pub fn dispatch_mcp_tool(
             let meta = backend::load_runtime_meta(&caps.data_dir, &vm.id);
             let qmp_ok = meta
                 .as_ref()
-                .and_then(|m| backend::qmp_command(Path::new(&m.qmp_socket), "query-status", None).ok())
+                .and_then(|m| {
+                    backend::qmp_command(Path::new(&m.qmp_socket), "query-status", None).ok()
+                })
                 .is_some();
             let status = json!({
                 "vm": vm.name,
@@ -1217,6 +1266,8 @@ pub fn dispatch_mcp_tool(
                 "paused": meta.as_ref().map(|m| m.paused).unwrap_or(false),
                 "suspended": backend::has_suspended_state(&caps.data_dir, &vm.id),
                 "pid": meta.as_ref().map(|m| m.pid),
+                "screenWidth": meta.as_ref().map(|m| m.screen_width),
+                "screenHeight": meta.as_ref().map(|m| m.screen_height),
                 "qmpReady": qmp_ok,
                 "guestAgentSocket": backend::agent_socket_path(&caps.data_dir, &vm.id).exists(),
                 "consoleSocket": backend::console_socket_path(&caps.data_dir, &vm.id).exists(),
@@ -1229,7 +1280,7 @@ pub fn dispatch_mcp_tool(
             mcp_text(serde_json::to_string_pretty(&status).unwrap_or_default(), false)
         }
 
-        "vmpal_exec" => {
+        "vmstudio_exec" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let timeout = args
@@ -1256,9 +1307,16 @@ pub fn dispatch_mcp_tool(
                         tool,
                         &vm.name,
                         res.exit_code == 0,
-                        &format!("exec `{}` -> exit {}", cmd.chars().take(40).collect::<String>(), res.exit_code),
+                        &format!(
+                            "exec `{}` -> exit {}",
+                            cmd.chars().take(40).collect::<String>(),
+                            res.exit_code
+                        ),
                     );
-                    mcp_text(serde_json::to_string_pretty(&res).unwrap_or_default(), res.exit_code != 0)
+                    mcp_text(
+                        serde_json::to_string_pretty(&res).unwrap_or_default(),
+                        res.exit_code != 0,
+                    )
                 }
                 Err(e) => {
                     log_agent_event(caps, source, tool, &vm.name, false, &e);
@@ -1267,7 +1325,7 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_screenshot" => {
+        "vmstudio_screenshot" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1275,7 +1333,8 @@ pub fn dispatch_mcp_tool(
             let vm = &store.vms[idx];
             if !vm.agent_control_enabled {
                 return mcp_text(
-                    "Agent control is off for this VM. Allow it in VM Settings -> AI Agents.".into(),
+                    "Agent control is off for this VM. Allow it in VM Settings -> AI Agents."
+                        .into(),
                     true,
                 );
             }
@@ -1307,7 +1366,7 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_type_text" => {
+        "vmstudio_type_text" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let enter = args.get("enter").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1320,16 +1379,29 @@ pub fn dispatch_mcp_tool(
             }
             match backend::send_vm_text(caps, &vm.id, text, enter) {
                 Ok(n) => {
-                    log_agent_event(caps, source, tool, &vm.name, true, &format!("Typed {} keys", n));
-                    mcp_text(format!("Typed {} key events into \"{}\".", n, vm.name), false)
+                    log_agent_event(
+                        caps,
+                        source,
+                        tool,
+                        &vm.name,
+                        true,
+                        &format!("Typed {} keys", n),
+                    );
+                    mcp_text(
+                        format!("Typed {} key events into \"{}\".", n, vm.name),
+                        false,
+                    )
                 }
                 Err(e) => mcp_text(e, true),
             }
         }
 
-        "vmpal_console_read" => {
+        "vmstudio_console_read" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
-            let max_chars = args.get("maxChars").and_then(|v| v.as_u64()).unwrap_or(4096) as usize;
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4096) as usize;
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
             };
@@ -1348,7 +1420,7 @@ pub fn dispatch_mcp_tool(
             )
         }
 
-        "vmpal_console_write" => {
+        "vmstudio_console_write" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
@@ -1361,13 +1433,16 @@ pub fn dispatch_mcp_tool(
             match backend::console_write(&caps.data_dir, &vm.id, text) {
                 Ok(()) => {
                     log_agent_event(caps, source, tool, &vm.name, true, "Wrote to serial console");
-                    mcp_text(format!("Sent {} bytes to serial console of \"{}\".", text.len(), vm.name), false)
+                    mcp_text(
+                        format!("Sent {} bytes to serial console of \"{}\".", text.len(), vm.name),
+                        false,
+                    )
                 }
                 Err(e) => mcp_text(e, true),
             }
         }
 
-        "vmpal_key" => {
+        "vmstudio_key" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1387,14 +1462,21 @@ pub fn dispatch_mcp_tool(
                 .unwrap_or_default();
             match backend::send_vm_keys(caps, &vm.id, &keys) {
                 Ok(()) => {
-                    log_agent_event(caps, source, tool, &vm.name, true, &format!("Sent keys {:?}", keys));
+                    log_agent_event(
+                        caps,
+                        source,
+                        tool,
+                        &vm.name,
+                        true,
+                        &format!("Sent keys {:?}", keys),
+                    );
                     mcp_text(format!("Sent keys {:?} to \"{}\".", keys, vm.name), false)
                 }
                 Err(e) => mcp_text(e, true),
             }
         }
 
-        "vmpal_mouse_button" => {
+        "vmstudio_mouse_button" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1408,14 +1490,24 @@ pub fn dispatch_mcp_tool(
             let btn = args.get("button").and_then(|v| v.as_str());
             match backend::send_vm_mouse(caps, &vm.id, x, y, btn, btn.is_some()) {
                 Ok(()) => {
-                    log_agent_event(caps, source, tool, &vm.name, true, &format!("Mouse ({}, {})", x, y));
-                    mcp_text(format!("Moved pointer to ({}, {}) in \"{}\".", x, y, vm.name), false)
+                    log_agent_event(
+                        caps,
+                        source,
+                        tool,
+                        &vm.name,
+                        true,
+                        &format!("Mouse ({}, {})", x, y),
+                    );
+                    mcp_text(
+                        format!("Moved pointer to ({}, {}) in \"{}\".", x, y, vm.name),
+                        false,
+                    )
                 }
                 Err(e) => mcp_text(e, true),
             }
         }
 
-        "vmpal_act" => {
+        "vmstudio_act" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1438,7 +1530,11 @@ pub fn dispatch_mcp_tool(
                         let keys: Vec<String> = item
                             .get("keys")
                             .and_then(|v| v.as_array())
-                            .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         if let Err(e) = backend::send_vm_keys(caps, &vm.id, &keys) {
                             return mcp_text(e, true);
@@ -1455,7 +1551,8 @@ pub fn dispatch_mcp_tool(
                             "middle_click" => Some("middle"),
                             _ => None,
                         };
-                        if let Err(e) = backend::send_vm_mouse(caps, &vm.id, x, y, btn, btn.is_some()) {
+                        if let Err(e) = backend::send_vm_mouse(caps, &vm.id, x, y, btn, btn.is_some())
+                        {
                             return mcp_text(e, true);
                         }
                         done += 1;
@@ -1465,11 +1562,18 @@ pub fn dispatch_mcp_tool(
                     }
                 }
             }
-            log_agent_event(caps, source, tool, &vm.name, true, &format!("Executed {} actions", done));
+            log_agent_event(
+                caps,
+                source,
+                tool,
+                &vm.name,
+                true,
+                &format!("Executed {} actions", done),
+            );
             mcp_text(format!("Completed {} actions on \"{}\".", done, vm.name), false)
         }
 
-        "vmpal_send_files" => {
+        "vmstudio_send_files" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
@@ -1481,70 +1585,133 @@ pub fn dispatch_mcp_tool(
             let paths: Vec<String> = args
                 .get("paths")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
                 .unwrap_or_default();
             match backend::send_files_to_vm(caps, vm, &paths) {
                 Ok(copied) => {
-                    log_agent_event(caps, source, tool, &vm.name, true, &format!("Copied {} files", copied.len()));
+                    log_agent_event(
+                        caps,
+                        source,
+                        tool,
+                        &vm.name,
+                        true,
+                        &format!("Copied {} files", copied.len()),
+                    );
                     mcp_text(serde_json::to_string_pretty(&copied).unwrap_or_default(), false)
                 }
                 Err(e) => mcp_text(e, true),
             }
         }
 
-        "vmpal_snapshots" => {
+        "vmstudio_snapshots" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
             };
             let vm = &store.vms[idx];
-            mcp_text(serde_json::to_string_pretty(&vm.snapshots).unwrap_or_default(), false)
+            mcp_text(
+                serde_json::to_string_pretty(&vm.snapshots).unwrap_or_default(),
+                false,
+            )
         }
 
-        "vmpal_take_snapshot" => {
+        "vmstudio_take_snapshot" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let snap_name = args
                 .get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Agent Snapshot")
                 .trim();
+            if snap_name.is_empty() {
+                return mcp_text("Enter a name for the snapshot.".into(), true);
+            }
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
             };
             let vm = store.vms[idx].clone();
+            if !vm.agent_control_enabled {
+                return mcp_text("Agent control is off for this VM.".into(), true);
+            }
             let running = backend::load_runtime_meta(&caps.data_dir, &vm.id).is_some();
-            let real_qcow2 = backend::create_qcow2_snapshot(caps, &vm, snap_name).unwrap_or(false);
-            let snap = VmSnapshot {
-                id: Uuid::new_v4().to_string(),
-                name: snap_name.to_string(),
-                created_at: Utc::now(),
-                while_running: running,
-                size_bytes: backend::disk_file_size(&vm.disk_path).unwrap_or(0) / 10,
-                real_qcow2,
-            };
-            store.vms[idx].snapshots.insert(0, snap.clone());
-            let _ = backend::save_library(&caps.data_dir, &store);
-            log_agent_event(caps, source, tool, &vm.name, true, &format!("Snapshot \"{}\"", snap_name));
-            mcp_text(serde_json::to_string_pretty(&snap).unwrap_or_default(), false)
+            match backend::create_qcow2_snapshot(caps, &vm, snap_name) {
+                Ok((tag, size_bytes)) => {
+                    let snap = VmSnapshot {
+                        id: Uuid::new_v4().to_string(),
+                        name: snap_name.to_string(),
+                        tag,
+                        created_at: Utc::now(),
+                        while_running: running,
+                        size_bytes,
+                        real_qcow2: true,
+                    };
+                    store.vms[idx].snapshots.insert(0, snap.clone());
+                    let _ = backend::save_library(&caps.data_dir, &store);
+                    log_agent_event(
+                        caps,
+                        source,
+                        tool,
+                        &vm.name,
+                        true,
+                        &format!("Snapshot \"{}\"", snap_name),
+                    );
+                    mcp_text(serde_json::to_string_pretty(&snap).unwrap_or_default(), false)
+                }
+                Err(e) => {
+                    log_agent_event(caps, source, tool, &vm.name, false, &e);
+                    mcp_text(format!("Failed taking snapshot: {}", e), true)
+                }
+            }
         }
 
-        "vmpal_revert_snapshot" => {
+        "vmstudio_revert_snapshot" => {
             let q = args.get("vm").and_then(|v| v.as_str()).unwrap_or("");
             let snap_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let Some(idx) = find_vm_index(&store, q) else {
                 return mcp_text(format!("VM \"{}\" not found.", q), true);
             };
             let vm = &store.vms[idx];
-            match backend::revert_qcow2_snapshot(caps, vm, snap_name) {
-                Ok(_) => {
-                    log_agent_event(caps, source, tool, &vm.name, true, &format!("Reverted to \"{}\"", snap_name));
-                    mcp_text(format!("Reverted \"{}\" to snapshot \"{}\".", vm.name, snap_name), false)
+            if !vm.agent_control_enabled {
+                return mcp_text("Agent control is off for this VM.".into(), true);
+            }
+            let snap_tag = vm
+                .snapshots
+                .iter()
+                .find(|s| s.name == snap_name || s.tag == snap_name)
+                .map(|s| {
+                    if s.tag.is_empty() {
+                        s.name.as_str()
+                    } else {
+                        s.tag.as_str()
+                    }
+                })
+                .unwrap_or(snap_name);
+            match backend::revert_qcow2_snapshot(caps, vm, snap_tag) {
+                Ok(()) => {
+                    log_agent_event(
+                        caps,
+                        source,
+                        tool,
+                        &vm.name,
+                        true,
+                        &format!("Reverted to \"{}\"", snap_name),
+                    );
+                    mcp_text(
+                        format!("Reverted \"{}\" to snapshot \"{}\".", vm.name, snap_name),
+                        false,
+                    )
                 }
-                Err(e) => mcp_text(e, true),
+                Err(e) => {
+                    log_agent_event(caps, source, tool, &vm.name, false, &e);
+                    mcp_text(e, true)
+                }
             }
         }
 
-        "vmpal_list_containers" => match backend::list_containers(caps) {
+        "vmstudio_list_containers" => match backend::list_containers(caps) {
             Ok(list) => {
                 let items: Vec<Value> = list
                     .iter()
@@ -1556,6 +1723,7 @@ pub fn dispatch_mcp_tool(
                             "status": c.status,
                             "running": c.running,
                             "ports": c.ports,
+                            "project": c.project,
                             "engine": c.engine
                         })
                     })
@@ -1565,21 +1733,39 @@ pub fn dispatch_mcp_tool(
             Err(e) => mcp_text(e, true),
         },
 
-        "vmpal_run_container" => {
+        "vmstudio_run_container" => {
             let image = args.get("image").and_then(|v| v.as_str()).unwrap_or("");
             let name = args.get("name").and_then(|v| v.as_str());
             let hp = args.get("host_port").and_then(|v| v.as_u64()).map(|v| v as u16);
-            let cp = args.get("container_port").and_then(|v| v.as_u64()).map(|v| v as u16);
-            match backend::container_run(caps, image, name, hp, cp) {
+            let cp = args
+                .get("container_port")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u16);
+            match backend::container_run(
+                caps,
+                image,
+                name,
+                hp,
+                cp,
+                Some(store.containers.cpu_limit),
+                Some(store.containers.memory_limit_gb),
+            ) {
                 Ok(id) => {
-                    log_agent_event(caps, source, tool, image, true, &format!("Started container {}", id));
+                    log_agent_event(
+                        caps,
+                        source,
+                        tool,
+                        image,
+                        true,
+                        &format!("Started container {}", id),
+                    );
                     mcp_text(format!("Started container {}", id), false)
                 }
                 Err(e) => mcp_text(e, true),
             }
         }
 
-        "vmpal_container_exec" => {
+        "vmstudio_container_exec" => {
             let id = args.get("container").and_then(|v| v.as_str()).unwrap_or("");
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             match backend::container_exec(caps, id, cmd) {
@@ -1588,7 +1774,7 @@ pub fn dispatch_mcp_tool(
             }
         }
 
-        "vmpal_list_scripts" => {
+        "vmstudio_list_scripts" => {
             let items: Vec<Value> = store
                 .scripts
                 .iter()
@@ -1598,14 +1784,16 @@ pub fn dispatch_mcp_tool(
                         "name": s.name,
                         "language": s.language.label(),
                         "run_on_this_pc": s.run_on_this_pc,
-                        "target_vm_ids": s.target_vm_ids
+                        "target_vm_ids": s.target_vm_ids,
+                        "clone_each_run": s.clone_each_run,
+                        "timeout_seconds": s.timeout_seconds
                     })
                 })
                 .collect();
             mcp_text(serde_json::to_string_pretty(&items).unwrap_or_default(), false)
         }
 
-        "vmpal_run_script" => {
+        "vmstudio_run_script" => {
             let q = args.get("script").and_then(|v| v.as_str()).unwrap_or("");
             let Some(sidx) = store
                 .scripts
@@ -1615,31 +1803,80 @@ pub fn dispatch_mcp_tool(
                 return mcp_text(format!("Script \"{}\" not found.", q), true);
             };
             let script = store.scripts[sidx].clone();
-            if script.run_on_this_pc && store.host_scripts_policy == HostScriptsPolicy::Off {
-                return mcp_text(
-                    "AI agents can't run Hub scripts on this PC. Change 'Scripts on this PC' in Settings -> AI Agents.".into(),
-                    true,
-                );
-            }
-            let target_vm = if !script.run_on_this_pc {
-                script
+
+            let run = if script.run_on_this_pc {
+                match store.host_scripts_policy {
+                    HostScriptsPolicy::Off => {
+                        let msg = "AI agents can't run Hub scripts on this PC (policy is Off). Change 'Scripts on this PC' in Settings -> AI Agents.";
+                        log_agent_event(caps, source, tool, &script.name, false, msg);
+                        return mcp_text(msg.into(), true);
+                    }
+                    HostScriptsPolicy::AskInApp => {
+                        let msg = "Host script policy is set to 'App Only'. Run this script inside VM Studio, or set 'Scripts on this PC' to 'Allow Agents' in Settings -> AI Agents.";
+                        log_agent_event(caps, source, tool, &script.name, false, msg);
+                        return mcp_text(msg.into(), true);
+                    }
+                    HostScriptsPolicy::Allow => backend::run_hub_script(
+                        caps,
+                        &script.body,
+                        script.language,
+                        HubScriptTarget::ThisPc,
+                        script.timeout_seconds,
+                    ),
+                }
+            } else {
+                let Some(vm) = script
                     .target_vm_ids
                     .first()
                     .and_then(|id| store.vms.iter().find(|v| &v.id == id))
                     .cloned()
-            } else {
-                None
+                else {
+                    let msg = format!(
+                        "Script \"{}\" targets a VM, but no valid target VM is configured.",
+                        script.name
+                    );
+                    log_agent_event(caps, source, tool, &script.name, false, &msg);
+                    return mcp_text(msg, true);
+                };
+                if !vm.agent_control_enabled {
+                    let msg = format!(
+                        "Agent control is off for target VM \"{}\". Allow it in VM Settings -> AI Agents.",
+                        vm.name
+                    );
+                    log_agent_event(caps, source, tool, &vm.name, false, &msg);
+                    return mcp_text(msg, true);
+                }
+                if script.clone_each_run {
+                    backend::run_hub_script_on_cloned_vm(
+                        caps,
+                        &script.body,
+                        script.language,
+                        &vm,
+                        &store.vms,
+                        script.timeout_seconds,
+                    )
+                } else {
+                    backend::run_hub_script(
+                        caps,
+                        &script.body,
+                        script.language,
+                        HubScriptTarget::Vm(&vm),
+                        script.timeout_seconds,
+                    )
+                }
             };
-            let run = backend::run_hub_script(
-                caps,
-                &script.body,
-                script.language,
-                target_vm.as_ref(),
-            );
+
             let ok = run.exit_code == 0;
             store.scripts[sidx].runs.insert(0, run.clone());
             let _ = backend::save_library(&caps.data_dir, &store);
-            log_agent_event(caps, source, tool, &script.name, ok, &format!("exit {}", run.exit_code));
+            log_agent_event(
+                caps,
+                source,
+                tool,
+                &script.name,
+                ok,
+                &format!("exit {}", run.exit_code),
+            );
             mcp_text(serde_json::to_string_pretty(&run).unwrap_or_default(), !ok)
         }
 
@@ -1649,7 +1886,7 @@ pub fn dispatch_mcp_tool(
 
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -1672,8 +1909,12 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 // ============================================================================
-// STANDALONE CLI RUNNER (compatible with coding agents invoking via bash)
+// STANDALONE CLI RUNNER
 // ============================================================================
+
+pub fn parse_start_headless(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--headless")
+}
 
 pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
     let cmd = args.first()?.as_str();
@@ -1686,20 +1927,27 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
         "mcp" => Some(serve_mcp()),
         "help" | "--help" | "-h" => {
             println!(
-                "VM Studio CLI & MCP Server\n\n\
+                "VM Studio CLI & MCP Server (vm-studio)\n\n\
                  Commands:\n  \
                  mcp                                  Start stdio MCP JSON-RPC 2.0 server for AI agents\n  \
                  list                                 List all virtual machines\n  \
-                 create <name> [--os ubuntu|alpine|windows] [--cpus N] [--ram-mb N] [--disk-gb N]\n  \
-                 start <vm> [--headless]              Start a VM with QEMU/KVM + QMP\n  \
+                 create <name> [--os ubuntu|alpine|debian|fedora|arch|windows] [--iso <path>] [--cpus N] [--ram-mb N] [--disk-gb N]\n  \
+                 start <vm> [--headless]              Start a VM with QEMU/KVM + QMP (graphical unless --headless)\n  \
                  stop <vm> [--force]                  Stop a running VM\n  \
+                 pause <vm>                           Pause a running VM\n  \
+                 resume <vm>                          Resume a paused VM\n  \
+                 suspend <vm>                         Suspend a running VM to disk\n  \
+                 clone <vm> [new-name]                Clone a stopped VM and its disk\n  \
+                 delete <vm>                          Stop and remove a VM and its disk files\n  \
                  status <vm>                          Show VM runtime & agent control status\n  \
                  exec <vm> -- <command...>            Run a shell command inside a running VM\n  \
+                 type-text <vm> <text> [--enter]      Type text directly into a running VM via QMP\n  \
+                 console <vm> [--max-chars N]         Read recent serial console output\n  \
                  screenshot <vm> <out.png>            Capture a live VM screen via QMP screendump\n  \
                  snapshots <vm>                       List VM snapshots\n  \
                  take-snapshot <vm> <name>            Create a qcow2/QMP snapshot\n  \
                  revert-snapshot <vm> <name>          Revert a VM to a snapshot\n  \
-                 check                                Check KVM, QEMU, Docker, and MCP readiness\n  \
+                 check                                Check KVM, QEMU, Docker/Podman, and MCP readiness\n  \
                  --screenshot <file.png>              Launch GUI, render 120 frames, save PNG and exit"
             );
             Some(0)
@@ -1715,7 +1963,14 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
                 .iter()
                 .filter(|a| a.status == AgentInstallStatus::Added)
                 .count();
-            println!("KVM: {}", if caps.kvm_available { "Ready" } else { "Unavailable" });
+            println!(
+                "KVM: {}",
+                if caps.kvm_available {
+                    "Ready"
+                } else {
+                    "Unavailable"
+                }
+            );
             println!(
                 "QEMU: {}",
                 caps.qemu_path
@@ -1744,12 +1999,12 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
             Some(0)
         }
         "list" => {
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_list_vms", &json!({}));
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_list_vms", &json!({}));
             print_mcp_result(&res)
         }
         "create" => {
             let Some(name) = args.get(1) else {
-                eprintln!("Usage: create <name> [--os ubuntu|alpine|windows] [--cpus N] [--ram-mb N] [--disk-gb N]");
+                eprintln!("Usage: create <name> [--os ubuntu|alpine|windows] [--iso <path>] [--cpus N] [--ram-mb N] [--disk-gb N]");
                 return Some(2);
             };
             let mut payload = json!({ "name": name });
@@ -1758,6 +2013,10 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
                 match args[i].as_str() {
                     "--os" if i + 1 < args.len() => {
                         payload["os"] = json!(args[i + 1]);
+                        i += 2;
+                    }
+                    "--iso" if i + 1 < args.len() => {
+                        payload["iso_path"] = json!(args[i + 1]);
                         i += 2;
                     }
                     "--cpus" if i + 1 < args.len() => {
@@ -1781,24 +2040,63 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
                     _ => i += 1,
                 }
             }
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_create_vm", &payload);
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_create_vm", &payload);
             print_mcp_result(&res)
         }
         "start" => {
             let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let headless = args.iter().any(|a| a == "--headless") || true;
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_start_vm", &json!({ "vm": vm, "headless": headless }));
+            let headless = parse_start_headless(args);
+            let res = dispatch_mcp_tool(
+                &caps,
+                "cli",
+                "vmstudio_start_vm",
+                &json!({ "vm": vm, "headless": headless }),
+            );
             print_mcp_result(&res)
         }
         "stop" => {
             let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let force = args.iter().any(|a| a == "--force");
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_stop_vm", &json!({ "vm": vm, "force": force }));
+            let res = dispatch_mcp_tool(
+                &caps,
+                "cli",
+                "vmstudio_stop_vm",
+                &json!({ "vm": vm, "force": force }),
+            );
+            print_mcp_result(&res)
+        }
+        "pause" => {
+            let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_pause_vm", &json!({ "vm": vm }));
+            print_mcp_result(&res)
+        }
+        "resume" => {
+            let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_restart_vm", &json!({ "vm": vm }));
+            print_mcp_result(&res)
+        }
+        "suspend" => {
+            let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_suspend_vm", &json!({ "vm": vm }));
+            print_mcp_result(&res)
+        }
+        "clone" => {
+            let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let mut payload = json!({ "vm": vm });
+            if let Some(n) = args.get(2) {
+                payload["name"] = json!(n);
+            }
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_clone_vm", &payload);
+            print_mcp_result(&res)
+        }
+        "delete" => {
+            let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_delete_vm", &json!({ "vm": vm }));
             print_mcp_result(&res)
         }
         "status" => {
             let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_status", &json!({ "vm": vm }));
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_status", &json!({ "vm": vm }));
             print_mcp_result(&res)
         }
         "exec" => {
@@ -1811,19 +2109,69 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
                 vec![]
             };
             let command = cmd_parts.join(" ");
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_exec", &json!({ "vm": vm, "command": command }));
+            let res = dispatch_mcp_tool(
+                &caps,
+                "cli",
+                "vmstudio_exec",
+                &json!({ "vm": vm, "command": command }),
+            );
+            print_mcp_result(&res)
+        }
+        "type-text" => {
+            let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let text = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let enter = args.iter().any(|a| a == "--enter");
+            let res = dispatch_mcp_tool(
+                &caps,
+                "cli",
+                "vmstudio_type_text",
+                &json!({ "vm": vm, "text": text, "enter": enter }),
+            );
+            print_mcp_result(&res)
+        }
+        "console" => {
+            let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let mut max_chars = 4096u64;
+            if let Some(pos) = args.iter().position(|a| a == "--max-chars") {
+                if let Some(v) = args.get(pos + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    max_chars = v;
+                }
+            }
+            let res = dispatch_mcp_tool(
+                &caps,
+                "cli",
+                "vmstudio_console_read",
+                &json!({ "vm": vm, "maxChars": max_chars }),
+            );
             print_mcp_result(&res)
         }
         "screenshot" => {
             let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let out = args.get(2).map(|s| s.as_str()).unwrap_or("vm-screen.png");
             let store = backend::load_library(&caps);
+            if !store.agents_can_manage_vms {
+                eprintln!("Coding agents cannot manage VMs yet. Enable access in Settings -> AI Agents.");
+                return Some(1);
+            }
             let Some(idx) = find_vm_index(&store, vm) else {
                 eprintln!("VM \"{}\" not found.", vm);
                 return Some(1);
             };
-            match backend::capture_vm_screenshot(&caps, &store.vms[idx].id, Path::new(out)) {
+            let target_vm = &store.vms[idx];
+            if !target_vm.agent_control_enabled {
+                eprintln!("Agent control is off for \"{}\".", target_vm.name);
+                return Some(1);
+            }
+            match backend::capture_vm_screenshot(&caps, &target_vm.id, Path::new(out)) {
                 Ok((w, h)) => {
+                    log_agent_event(
+                        &caps,
+                        "cli",
+                        "vmstudio_screenshot",
+                        &target_vm.name,
+                        true,
+                        &format!("Saved {}x{} screenshot to {}", w, h, out),
+                    );
                     println!("Saved {}x{} screenshot to {}", w, h, out);
                     Some(0)
                 }
@@ -1835,19 +2183,29 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
         }
         "snapshots" => {
             let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_snapshots", &json!({ "vm": vm }));
+            let res = dispatch_mcp_tool(&caps, "cli", "vmstudio_snapshots", &json!({ "vm": vm }));
             print_mcp_result(&res)
         }
         "take-snapshot" => {
             let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let name = args.get(2).map(|s| s.as_str()).unwrap_or("Snapshot");
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_take_snapshot", &json!({ "vm": vm, "name": name }));
+            let res = dispatch_mcp_tool(
+                &caps,
+                "cli",
+                "vmstudio_take_snapshot",
+                &json!({ "vm": vm, "name": name }),
+            );
             print_mcp_result(&res)
         }
         "revert-snapshot" => {
             let vm = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let name = args.get(2).map(|s| s.as_str()).unwrap_or("");
-            let res = dispatch_mcp_tool(&caps, "cli", "vmpal_revert_snapshot", &json!({ "vm": vm, "name": name }));
+            let res = dispatch_mcp_tool(
+                &caps,
+                "cli",
+                "vmstudio_revert_snapshot",
+                &json!({ "vm": vm, "name": name }),
+            );
             print_mcp_result(&res)
         }
         _ => None,
@@ -1868,4 +2226,133 @@ fn print_mcp_result(res: &Value) -> Option<i32> {
         }
     }
     Some(if is_err { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{HubColor, HubScript, ScriptLanguage};
+
+    fn test_caps(dir: &Path) -> HostCapabilities {
+        HostCapabilities {
+            qemu_path: None,
+            qemu_img_path: None,
+            docker_path: None,
+            podman_path: None,
+            ssh_path: None,
+            kvm_available: false,
+            host_cpus: 4,
+            host_ram_total_mb: 8192,
+            host_ram_avail_mb: 4096,
+            data_dir: dir.to_path_buf(),
+            exe_path: PathBuf::from("/usr/local/bin/vm-studio"),
+        }
+    }
+
+    #[test]
+    fn mcp_notifications_without_id_return_no_response() {
+        let dir = std::env::temp_dir().join(format!("vmstudio-mcp-{}", Uuid::new_v4()));
+        let caps = test_caps(&dir);
+
+        assert!(handle_mcp_request(&caps, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
+        assert!(handle_mcp_request(&caps, &json!({ "jsonrpc": "2.0", "method": "custom_notification" })).is_none());
+
+        let init = handle_mcp_request(&caps, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "vm-studio");
+
+        let tools = handle_mcp_request(&caps, &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
+        let arr = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(arr.len(), 29);
+        assert!(arr.iter().all(|t| t["name"].as_str().unwrap().starts_with("vmstudio_")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_scripts_policy_blocks_ask_in_app_and_off_and_never_falls_back_to_host() {
+        let dir = std::env::temp_dir().join(format!("vmstudio-policy-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let caps = test_caps(&dir);
+
+        let mut store = LibraryStore::empty_defaults(&dir);
+        store.host_scripts_policy = HostScriptsPolicy::AskInApp;
+        store.scripts.push(HubScript {
+            id: "s-host".into(),
+            name: "Host Echo".into(),
+            language: ScriptLanguage::Shell,
+            color: HubColor::Blue,
+            body: "echo SHOULD_NOT_RUN".into(),
+            run_on_this_pc: true,
+            target_vm_ids: vec![],
+            clone_each_run: false,
+            timeout_seconds: 10,
+            runs: vec![],
+        });
+        store.scripts.push(HubScript {
+            id: "s-vm-missing".into(),
+            name: "VM Missing".into(),
+            language: ScriptLanguage::Shell,
+            color: HubColor::Red,
+            body: "echo MUST_NOT_FALLBACK_TO_HOST".into(),
+            run_on_this_pc: false,
+            target_vm_ids: vec![],
+            clone_each_run: false,
+            timeout_seconds: 10,
+            runs: vec![],
+        });
+        backend::save_library(&dir, &store).unwrap();
+
+        // AskInApp must block unattended MCP host execution
+        let r1 = dispatch_mcp_tool(&caps, "mcp", "vmstudio_run_script", &json!({ "script": "Host Echo" }));
+        assert_eq!(r1["isError"], true);
+
+        // Missing VM target must NEVER fall back to host even when policy is Allow
+        store.host_scripts_policy = HostScriptsPolicy::Allow;
+        backend::save_library(&dir, &store).unwrap();
+        let r2 = dispatch_mcp_tool(&caps, "mcp", "vmstudio_run_script", &json!({ "script": "VM Missing" }));
+        assert_eq!(r2["isError"], true);
+        assert!(r2["content"][0]["text"].as_str().unwrap().contains("no valid target VM"));
+
+        // Allow permits explicit host script
+        let r3 = dispatch_mcp_tool(&caps, "mcp", "vmstudio_run_script", &json!({ "script": "Host Echo" }));
+        assert_eq!(r3["isError"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toml_inspection_is_scoped_to_mcp_servers_section() {
+        let toml = r#"
+[other_section]
+command = "/usr/local/bin/vm-studio"
+
+[mcp_servers.vm_studio]
+command = "/old/path/vm-studio"
+args = ["mcp"]
+"#;
+        assert_eq!(
+            inspect_toml_server_status(toml, "mcp_servers.vm_studio", "/usr/local/bin/vm-studio"),
+            AgentInstallStatus::Outdated
+        );
+
+        let updated = r#"
+[mcp_servers.vm_studio]
+command = "/usr/local/bin/vm-studio"
+args = ["mcp"]
+"#;
+        assert_eq!(
+            inspect_toml_server_status(updated, "mcp_servers.vm_studio", "/usr/local/bin/vm-studio"),
+            AgentInstallStatus::Added
+        );
+    }
+
+    #[test]
+    fn cli_start_headless_flag_respects_argument() {
+        assert!(!parse_start_headless(&["start".into(), "ubuntu".into()]));
+        assert!(parse_start_headless(&[
+            "start".into(),
+            "ubuntu".into(),
+            "--headless".into()
+        ]));
+    }
 }

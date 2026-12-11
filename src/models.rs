@@ -1,7 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MainSection {
@@ -36,14 +35,6 @@ impl GuestOs {
             GuestOs::AlpineLinux => "Alpine Linux",
             GuestOs::LinuxOther => "Other Linux Distro",
             GuestOs::Windows11 => "Windows 11",
-        }
-    }
-
-    pub fn family_label(&self) -> &'static str {
-        if self.is_windows() {
-            "Windows"
-        } else {
-            "Linux"
         }
     }
 
@@ -139,6 +130,8 @@ pub struct PortForward {
 pub struct VmSnapshot {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub tag: String,
     pub created_at: DateTime<Utc>,
     pub while_running: bool,
     pub size_bytes: u64,
@@ -152,36 +145,69 @@ pub struct VmConfig {
     pub guest: GuestOs,
     pub location: String,
     pub disk_path: String,
+    #[serde(default)]
     pub iso_path: String,
     pub cpu_count: u32,
     pub memory_mb: u32,
     pub disk_limit_gb: u32,
+    #[serde(default)]
     pub gpu_acceleration: bool,
+    #[serde(default)]
     pub nested_virtualization: bool,
+    #[serde(default = "default_true")]
     pub speakers_enabled: bool,
+    #[serde(default)]
     pub microphone_enabled: bool,
+    #[serde(default = "default_true")]
     pub network_enabled: bool,
-    pub clipboard_enabled: bool,
-    pub drag_and_drop_enabled: bool,
+    #[serde(default)]
     pub terminal_only: bool,
+    #[serde(default = "default_display_sizing")]
     pub display_sizing: DisplaySizing,
+    #[serde(default = "default_display_w")]
     pub display_width: u32,
+    #[serde(default = "default_display_h")]
     pub display_height: u32,
-    pub display_scale: f32,
+    #[serde(default = "default_user")]
     pub account_user: String,
-    pub account_password_saved: bool,
+    #[serde(default)]
     pub ssh_host_port: u16,
+    #[serde(default = "default_true")]
     pub agent_control_enabled: bool,
+    #[serde(default)]
     pub shared_folders: Vec<SharedFolder>,
+    #[serde(default)]
     pub port_forwards: Vec<PortForward>,
+    #[serde(default)]
     pub snapshots: Vec<VmSnapshot>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
     pub last_started_at: Option<DateTime<Utc>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_display_sizing() -> DisplaySizing {
+    DisplaySizing::MatchWindow
+}
+
+fn default_display_w() -> u32 {
+    1280
+}
+
+fn default_display_h() -> u32 {
+    800
+}
+
+fn default_user() -> String {
+    "developer".to_string()
 }
 
 impl VmConfig {
     pub fn memory_gb_display(&self) -> String {
-        if self.memory_mb % 1024 == 0 {
+        if self.memory_mb.is_multiple_of(1024) {
             format!("{} GB RAM", self.memory_mb / 1024)
         } else {
             format!("{:.1} GB RAM", self.memory_mb as f32 / 1024.0)
@@ -219,8 +245,9 @@ impl RemoteTransport {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RemoteConnectionState {
+    #[default]
     Disconnected,
     Connecting,
     Connected,
@@ -234,10 +261,15 @@ pub struct RemoteComputer {
     pub port: u16,
     pub username: String,
     pub transport: RemoteTransport,
+    #[serde(default)]
     pub use_ssh_key: bool,
+    #[serde(default)]
     pub key_path: String,
-    pub cf_client_id: String,
+    #[serde(skip)]
     pub state: RemoteConnectionState,
+    #[serde(skip)]
+    pub host_info: Option<String>,
+    #[serde(default)]
     pub last_connected: Option<DateTime<Utc>>,
 }
 
@@ -338,10 +370,18 @@ pub struct HubScript {
     pub color: HubColor,
     pub body: String,
     pub run_on_this_pc: bool,
+    #[serde(default)]
     pub target_vm_ids: Vec<String>,
+    #[serde(default)]
     pub clone_each_run: bool,
+    #[serde(default = "default_script_timeout")]
     pub timeout_seconds: u32,
+    #[serde(default)]
     pub runs: Vec<ScriptRun>,
+}
+
+fn default_script_timeout() -> u32 {
+    120
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,50 +395,28 @@ impl HostScriptsPolicy {
     pub fn label(&self) -> &'static str {
         match self {
             HostScriptsPolicy::Off => "Off",
-            HostScriptsPolicy::AskInApp => "Ask in App",
-            HostScriptsPolicy::Allow => "Allow (agents ask you)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteControlSettings {
-    pub enabled: bool,
-    pub ssh_port: u16,
-    pub see_screen: bool,
-    pub mouse_keyboard: bool,
-    pub share_clipboard: bool,
-    pub run_commands: bool,
-    pub run_admin_commands: bool,
-    pub tailscale_enabled: bool,
-    pub tailscale_anyone_in_tailnet: bool,
-    pub cloudflare_mode: String, // "off" | "quick" | "fixed"
-}
-
-impl Default for RemoteControlSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            ssh_port: 22,
-            see_screen: true,
-            mouse_keyboard: true,
-            share_clipboard: true,
-            run_commands: true,
-            run_admin_commands: false,
-            tailscale_enabled: false,
-            tailscale_anyone_in_tailnet: false,
-            cloudflare_mode: "off".to_string(),
+            HostScriptsPolicy::AskInApp => "App Only (block unattended MCP)",
+            HostScriptsPolicy::Allow => "Allow Agents",
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainersSettings {
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_container_cpus")]
     pub cpu_limit: u32,
+    #[serde(default = "default_container_ram")]
     pub memory_limit_gb: u32,
-    pub start_on_login: bool,
-    pub docker_context_ready: bool,
+}
+
+fn default_container_cpus() -> u32 {
+    4
+}
+
+fn default_container_ram() -> u32 {
+    4
 }
 
 impl Default for ContainersSettings {
@@ -407,8 +425,6 @@ impl Default for ContainersSettings {
             enabled: true,
             cpu_limit: 4,
             memory_limit_gb: 4,
-            start_on_login: false,
-            docker_context_ready: false,
         }
     }
 }
@@ -436,16 +452,28 @@ pub struct AgentActivityEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryStore {
     pub version: u32,
+    #[serde(default = "default_true")]
     pub dark_mode: bool,
+    #[serde(default = "default_true")]
     pub agents_can_manage_vms: bool,
+    #[serde(default = "default_host_scripts_policy")]
     pub host_scripts_policy: HostScriptsPolicy,
-    pub remote_control: RemoteControlSettings,
+    #[serde(default)]
     pub containers: ContainersSettings,
+    #[serde(default)]
     pub locations: Vec<String>,
+    #[serde(default)]
     pub base_images: Vec<BaseOsItem>,
+    #[serde(default)]
     pub vms: Vec<VmConfig>,
+    #[serde(default)]
     pub remote_computers: Vec<RemoteComputer>,
+    #[serde(default)]
     pub scripts: Vec<HubScript>,
+}
+
+fn default_host_scripts_policy() -> HostScriptsPolicy {
+    HostScriptsPolicy::AskInApp
 }
 
 impl LibraryStore {
@@ -457,7 +485,6 @@ impl LibraryStore {
             dark_mode: true,
             agents_can_manage_vms: true,
             host_scripts_policy: HostScriptsPolicy::AskInApp,
-            remote_control: RemoteControlSettings::default(),
             containers: ContainersSettings::default(),
             locations: vec![default_loc],
             base_images: Vec::new(),
