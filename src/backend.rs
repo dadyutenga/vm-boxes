@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -309,18 +309,40 @@ pub fn append_activity(data_dir: &Path, event: &AgentActivityEvent) {
     }
 }
 
+/// Reads at most the last `max_bytes` from a file using `SeekFrom::End` so large logs stay O(1).
+pub fn read_file_tail_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 || max_bytes == 0 {
+        return Some(Vec::new());
+    }
+    let to_read = (len.min(max_bytes as u64)) as usize;
+    if len > max_bytes as u64 {
+        file.seek(SeekFrom::End(-(to_read as i64))).ok()?;
+    }
+    let mut buf = Vec::with_capacity(to_read);
+    file.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Returns `(mtime, byte_len)` for `activity.jsonl` so callers can skip re-reading unchanged logs.
+pub fn activity_file_stamp(data_dir: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(activity_log_path(data_dir)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 pub fn load_recent_activity(data_dir: &Path, limit: usize) -> Vec<AgentActivityEvent> {
-    let Ok(raw) = fs::read_to_string(activity_log_path(data_dir)) else {
+    let Some(bytes) = read_file_tail_bytes(&activity_log_path(data_dir), 128 * 1024) else {
         return Vec::new();
     };
+    let raw = String::from_utf8_lossy(&bytes);
     let mut items: Vec<AgentActivityEvent> = raw
         .lines()
+        .rev()
         .filter_map(|l| serde_json::from_str::<AgentActivityEvent>(l).ok())
+        .take(limit)
         .collect();
-    if items.len() > limit {
-        items = items.split_off(items.len() - limit);
-    }
-    items.reverse();
+    items.shrink_to_fit();
     items
 }
 
@@ -1530,14 +1552,50 @@ fn record_screen_dimensions(data_dir: &Path, vm_id: &str, w: u32, h: u32) {
     }
 }
 
-/// Captures the live VM framebuffer via QMP `screendump` into raw RGBA pixels for in-app rendering.
-pub fn capture_vm_screenshot_rgba(
+/// Outcome of a live VM framebuffer capture with change detection.
+pub enum ScreenCaptureOutcome {
+    Unchanged,
+    Frame {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        hash: u64,
+    },
+}
+
+fn fnv1a_hash_bytes(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let v = u64::from_ne_bytes(*chunk);
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in rem {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn live_screendump_path(data_dir: &Path, vm_id: &str) -> PathBuf {
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        return shm.join(format!("vm-studio-{}-{}-live.ppm", std::process::id(), vm_id));
+    }
+    runtime_dir(data_dir).join(format!("{}-live.ppm", vm_id))
+}
+
+/// Captures the live VM framebuffer via QMP `screendump` into raw RGBA pixels, skipping RGBA
+/// allocation and GPU upload when the framebuffer hash matches `prev_hash`.
+pub fn capture_vm_screenshot_rgba_if_changed(
     caps: &HostCapabilities,
     vm_id: &str,
-) -> Result<(u32, u32, Vec<u8>), String> {
+    prev_hash: Option<u64>,
+) -> Result<ScreenCaptureOutcome, String> {
     let meta = load_runtime_meta(&caps.data_dir, vm_id)
         .ok_or_else(|| "The VM isn't running.".to_string())?;
-    let ppm_path = runtime_dir(&caps.data_dir).join(format!("{}-live.ppm", vm_id));
+    let ppm_path = live_screendump_path(&caps.data_dir, vm_id);
     qmp_command(
         Path::new(&meta.qmp_socket),
         "screendump",
@@ -1545,13 +1603,27 @@ pub fn capture_vm_screenshot_rgba(
     )?;
     let bytes = fs::read(&ppm_path).map_err(|e| format!("Failed reading screendump: {}", e))?;
     let _ = fs::remove_file(&ppm_path);
-    let (w, h, rgb) = decode_ppm_p6(&bytes)?;
-    record_screen_dimensions(&caps.data_dir, vm_id, w, h);
-    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    let (w, h, rgb) = decode_ppm_p6_slice(&bytes)?;
+    if meta.screen_width != w || meta.screen_height != h {
+        record_screen_dimensions(&caps.data_dir, vm_id, w, h);
     }
-    Ok((w, h, rgba))
+    let hash = fnv1a_hash_bytes(rgb) ^ ((w as u64) << 32) ^ (h as u64);
+    if prev_hash == Some(hash) {
+        return Ok(ScreenCaptureOutcome::Unchanged);
+    }
+    let pixel_count = (w as usize) * (h as usize);
+    let mut rgba = vec![255u8; pixel_count * 4];
+    for (src, dst) in rgb.as_chunks::<3>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    Ok(ScreenCaptureOutcome::Frame {
+        width: w,
+        height: h,
+        rgba,
+        hash,
+    })
 }
 
 /// Captures the live VM framebuffer via QMP `screendump` and saves it as a PNG.
@@ -1562,7 +1634,7 @@ pub fn capture_vm_screenshot(
 ) -> Result<(u32, u32), String> {
     let meta = load_runtime_meta(&caps.data_dir, vm_id)
         .ok_or_else(|| "The VM isn't running.".to_string())?;
-    let ppm_path = runtime_dir(&caps.data_dir).join(format!("{}-screen.ppm", vm_id));
+    let ppm_path = live_screendump_path(&caps.data_dir, vm_id);
     qmp_command(
         Path::new(&meta.qmp_socket),
         "screendump",
@@ -1571,9 +1643,11 @@ pub fn capture_vm_screenshot(
 
     let bytes = fs::read(&ppm_path).map_err(|e| format!("Failed reading screendump: {}", e))?;
     let _ = fs::remove_file(&ppm_path);
-    let (w, h, rgb) = decode_ppm_p6(&bytes)?;
-    record_screen_dimensions(&caps.data_dir, vm_id, w, h);
-    let img = image::RgbImage::from_raw(w, h, rgb)
+    let (w, h, rgb_slice) = decode_ppm_p6_slice(&bytes)?;
+    if meta.screen_width != w || meta.screen_height != h {
+        record_screen_dimensions(&caps.data_dir, vm_id, w, h);
+    }
+    let img = image::RgbImage::from_raw(w, h, rgb_slice.to_vec())
         .ok_or_else(|| "Invalid framebuffer dimensions.".to_string())?;
     if let Some(parent) = png_out.parent() {
         let _ = fs::create_dir_all(parent);
@@ -1583,9 +1657,9 @@ pub fn capture_vm_screenshot(
     Ok((w, h))
 }
 
-fn decode_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_ppm_p6_slice(data: &[u8]) -> Result<(u32, u32, &[u8]), String> {
     let mut i = 0usize;
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(4);
     while tokens.len() < 4 && i < data.len() {
         while i < data.len() && data[i].is_ascii_whitespace() {
             i += 1;
@@ -1601,7 +1675,7 @@ fn decode_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             i += 1;
         }
         if i > start {
-            tokens.push(std::str::from_utf8(&data[start..i]).unwrap_or("").to_string());
+            tokens.push(std::str::from_utf8(&data[start..i]).unwrap_or(""));
         }
     }
     if tokens.len() < 4 || tokens[0] != "P6" {
@@ -1616,7 +1690,7 @@ fn decode_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if data.len().saturating_sub(i) < expected {
         return Err("Truncated PPM pixel payload.".into());
     }
-    Ok((w, h, data[i..i + expected].to_vec()))
+    Ok((w, h, &data[i..i + expected]))
 }
 
 /// Sends keyboard keys into a running VM via QMP `send-key`.
@@ -1723,9 +1797,10 @@ pub fn send_vm_text(
     Ok(sent)
 }
 
-/// UTF-8 safe tail reader for a VM's serial console log (`console.log`).
+/// UTF-8 safe tail reader for a VM's serial console log (`console.log`) using O(1) seek-from-end.
 pub fn console_read_tail(data_dir: &Path, vm_id: &str, max_chars: usize) -> String {
-    let Ok(bytes) = fs::read(console_log_path(data_dir, vm_id)) else {
+    let read_cap = max_chars.saturating_mul(2).max(4096);
+    let Some(bytes) = read_file_tail_bytes(&console_log_path(data_dir, vm_id), read_cap) else {
         return String::new();
     };
     tail_utf8_safe(&String::from_utf8_lossy(&bytes), max_chars)
@@ -2367,15 +2442,13 @@ fn combine_output(stdout: &str, stderr: &str) -> String {
 }
 
 pub fn read_vm_log_tail(data_dir: &Path, vm_id: &str, max_lines: usize) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(vm_log_path(data_dir, vm_id)) else {
+    let Some(bytes) = read_file_tail_bytes(&vm_log_path(data_dir, vm_id), 64 * 1024) else {
         return Vec::new();
     };
-    let lines: Vec<String> = raw.lines().map(|s| s.to_string()).collect();
-    if lines.len() > max_lines {
-        lines[lines.len() - max_lines..].to_vec()
-    } else {
-        lines
-    }
+    let raw = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = raw.lines().rev().take(max_lines).map(|s| s.to_string()).collect();
+    lines.reverse();
+    lines
 }
 
 // ============================================================================
@@ -2728,11 +2801,13 @@ pub fn container_exec(
     }
 }
 
-/// Live VM state tracker used by the GUI to synchronize phases and logs with runtime/*.json.
+/// Live VM state tracker used by the GUI to synchronize phases, runtime meta, and logs with runtime/*.json.
 pub struct VmRuntimeTracker {
     pub data_dir: PathBuf,
     pub phases: HashMap<String, VmPhase>,
+    pub metas: HashMap<String, VmRuntimeMeta>,
     pub logs: HashMap<String, Vec<String>>,
+    pub console_tails: HashMap<String, String>,
     pub last_sync: Instant,
 }
 
@@ -2741,13 +2816,26 @@ impl VmRuntimeTracker {
         Self {
             data_dir,
             phases: HashMap::new(),
+            metas: HashMap::new(),
             logs: HashMap::new(),
+            console_tails: HashMap::new(),
             last_sync: Instant::now() - Duration::from_secs(10),
         }
     }
 
     pub fn phase(&self, vm_id: &str) -> VmPhase {
         self.phases.get(vm_id).copied().unwrap_or(VmPhase::Stopped)
+    }
+
+    pub fn meta(&self, vm_id: &str) -> Option<&VmRuntimeMeta> {
+        self.metas.get(vm_id)
+    }
+
+    pub fn console_tail(&self, vm_id: &str) -> &str {
+        self.console_tails
+            .get(vm_id)
+            .map(|s| s.as_str())
+            .unwrap_or("")
     }
 
     pub fn sync(&mut self, vms: &[VmConfig]) {
@@ -2768,14 +2856,22 @@ impl VmRuntimeTracker {
                     VmPhase::Running
                 };
                 self.phases.insert(vm.id.clone(), phase);
+                self.metas.insert(vm.id.clone(), meta);
                 let tail = read_vm_log_tail(&self.data_dir, &vm.id, 200);
                 if !tail.is_empty() {
                     self.logs.insert(vm.id.clone(), tail);
                 }
-            } else if has_suspended_state(&self.data_dir, &vm.id) {
-                self.phases.insert(vm.id.clone(), VmPhase::Suspended);
+                let console = console_read_tail(&self.data_dir, &vm.id, 4000);
+                if !console.is_empty() {
+                    self.console_tails.insert(vm.id.clone(), console);
+                }
             } else {
-                self.phases.insert(vm.id.clone(), VmPhase::Stopped);
+                self.metas.remove(&vm.id);
+                if has_suspended_state(&self.data_dir, &vm.id) {
+                    self.phases.insert(vm.id.clone(), VmPhase::Suspended);
+                } else {
+                    self.phases.insert(vm.id.clone(), VmPhase::Stopped);
+                }
             }
         }
     }
@@ -2944,5 +3040,21 @@ mod tests {
         assert!(args.contains(&"/home/u/.ssh/id_ed25519".to_string()));
         assert!(args.iter().any(|a| a.contains("cloudflared access ssh")));
         assert!(args.contains(&"admin@ssh.example.com".to_string()));
+    }
+
+    #[test]
+    fn read_file_tail_bytes_reads_only_tail() {
+        let tmp_file = std::env::temp_dir().join(format!("vmstudio-tail-{}.log", Uuid::new_v4()));
+        fs::write(&tmp_file, b"0123456789abcdefghij").unwrap();
+        assert_eq!(
+            read_file_tail_bytes(&tmp_file, 6).unwrap(),
+            b"efghij".to_vec()
+        );
+        assert_eq!(
+            read_file_tail_bytes(&tmp_file, 100).unwrap(),
+            b"0123456789abcdefghij".to_vec()
+        );
+        assert_eq!(read_file_tail_bytes(&tmp_file, 0).unwrap(), Vec::<u8>::new());
+        let _ = fs::remove_file(&tmp_file);
     }
 }

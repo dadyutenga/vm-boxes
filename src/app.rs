@@ -130,6 +130,42 @@ enum IsoPickTarget {
     BaseOs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainerLogLevel {
+    Normal,
+    Warn,
+    Error,
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn parse_container_log_lines(text: &str) -> Vec<(ContainerLogLevel, String)> {
+    text.lines()
+        .map(|line| {
+            let level = if contains_ascii_ignore_case(line, b"error")
+                || contains_ascii_ignore_case(line, b"fatal")
+                || contains_ascii_ignore_case(line, b"panic")
+                || contains_ascii_ignore_case(line, b"[emerg]")
+            {
+                ContainerLogLevel::Error
+            } else if contains_ascii_ignore_case(line, b"warn") {
+                ContainerLogLevel::Warn
+            } else {
+                ContainerLogLevel::Normal
+            };
+            (level, line.to_string())
+        })
+        .collect()
+}
+
 enum BgEvent {
     VmStarted {
         vm_id: String,
@@ -187,7 +223,7 @@ enum BgEvent {
     },
     VmScreenCaptured {
         vm_id: String,
-        result: Result<(u32, u32, Vec<u8>), String>,
+        result: Result<backend::ScreenCaptureOutcome, String>,
     },
     VmScreenshotSaved {
         result: Result<(u32, u32, PathBuf), String>,
@@ -363,8 +399,11 @@ pub struct VmStudioApp {
     console_type_input: String,
     vm_screen_texture: Option<egui::TextureHandle>,
     vm_screen_size: [u32; 2],
+    vm_screen_hash: Option<u64>,
     last_screen_refresh: Instant,
     vm_show_logs_tab: bool,
+    applied_dark_mode: Option<bool>,
+    cached_palette: Palette,
 
     // Modals
     show_app_settings: bool,
@@ -405,6 +444,7 @@ pub struct VmStudioApp {
     containers_error: Option<String>,
     selected_container_id: Option<String>,
     container_logs_text: String,
+    container_log_lines: Vec<(ContainerLogLevel, String)>,
     container_logs_in_flight: bool,
     last_container_logs_refresh: Instant,
     last_containers_refresh: Instant,
@@ -418,6 +458,7 @@ pub struct VmStudioApp {
     coding_agents: Vec<CodingAgentEntry>,
     recent_activity: Vec<AgentActivityEvent>,
     last_activity_poll: Instant,
+    last_activity_stamp: Option<(SystemTime, u64)>,
     local_isos: Vec<backend::LocalIsoInfo>,
 
     // Toast feedback
@@ -439,7 +480,13 @@ impl VmStudioApp {
         let selected_script_id = store.scripts.first().map(|s| s.id.clone());
         let coding_agents = agents::detect_coding_agents(&caps.exe_path);
         let recent_activity = backend::load_recent_activity(&caps.data_dir, 25);
+        let last_activity_stamp = backend::activity_file_stamp(&caps.data_dir);
         let local_isos = backend::discover_local_isos(&caps.data_dir);
+        let cached_palette = if store.dark_mode {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
         let mut tracker = VmRuntimeTracker::new(caps.data_dir.clone());
         tracker.sync(&store.vms);
 
@@ -492,8 +539,11 @@ impl VmStudioApp {
             console_type_input: String::new(),
             vm_screen_texture: None,
             vm_screen_size: [0, 0],
+            vm_screen_hash: None,
             last_screen_refresh: Instant::now() - Duration::from_secs(10),
             vm_show_logs_tab: false,
+            applied_dark_mode: None,
+            cached_palette,
             show_app_settings,
             app_settings_pane,
             vm_settings_target_id,
@@ -526,6 +576,7 @@ impl VmStudioApp {
             containers_error: None,
             selected_container_id: None,
             container_logs_text: String::new(),
+            container_log_lines: Vec::new(),
             container_logs_in_flight: false,
             last_container_logs_refresh: Instant::now() - Duration::from_secs(30),
             last_containers_refresh: Instant::now() - Duration::from_secs(30),
@@ -535,6 +586,7 @@ impl VmStudioApp {
             coding_agents,
             recent_activity,
             last_activity_poll: Instant::now(),
+            last_activity_stamp,
             local_isos,
             toast: None,
             screenshot_path,
@@ -560,6 +612,7 @@ impl VmStudioApp {
         if self.open_console_vm_id.as_deref() != Some(vm_id.as_str()) {
             self.vm_screen_texture = None;
             self.vm_screen_size = [0, 0];
+            self.vm_screen_hash = None;
             self.console_cmd_output.clear();
             self.console_type_input.clear();
             self.last_screen_refresh = Instant::now() - Duration::from_secs(10);
@@ -760,17 +813,28 @@ impl VmStudioApp {
                 BgEvent::VmScreenCaptured { vm_id, result } => {
                     self.screen_capture_in_flight = false;
                     if self.open_console_vm_id.as_deref() == Some(vm_id.as_str()) {
-                        if let Ok((w, h, rgba)) = result {
+                        if let Ok(backend::ScreenCaptureOutcome::Frame {
+                            width,
+                            height,
+                            rgba,
+                            hash,
+                        }) = result
+                        {
                             let img = egui::ColorImage::from_rgba_unmultiplied(
-                                [w as usize, h as usize],
+                                [width as usize, height as usize],
                                 &rgba,
                             );
-                            self.vm_screen_size = [w, h];
-                            self.vm_screen_texture = Some(ctx.load_texture(
-                                format!("vm-screen-{}", vm_id),
-                                img,
-                                egui::TextureOptions::LINEAR,
-                            ));
+                            self.vm_screen_size = [width, height];
+                            self.vm_screen_hash = Some(hash);
+                            if let Some(tex) = &mut self.vm_screen_texture {
+                                tex.set(img, egui::TextureOptions::LINEAR);
+                            } else {
+                                self.vm_screen_texture = Some(ctx.load_texture(
+                                    format!("vm-screen-{}", vm_id),
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
                         }
                     }
                 }
@@ -851,6 +915,7 @@ impl VmStudioApp {
                                 self.selected_container_id =
                                     self.containers.first().map(|c| c.id.clone());
                                 self.container_logs_text.clear();
+                                self.container_log_lines.clear();
                                 if let Some(cid) = self.selected_container_id.clone() {
                                     self.fetch_container_logs(ctx, cid);
                                 }
@@ -894,9 +959,15 @@ impl VmStudioApp {
                     self.container_logs_in_flight = false;
                     if self.selected_container_id.as_deref() == Some(container_id.as_str()) {
                         match result {
-                            Ok(txt) => self.container_logs_text = txt,
+                            Ok(txt) => {
+                                self.container_log_lines = parse_container_log_lines(&txt);
+                                self.container_logs_text = txt;
+                            }
                             Err(e) => {
-                                self.container_logs_text = format!("Error loading logs: {}", e)
+                                let msg = format!("Error loading logs: {}", e);
+                                self.container_log_lines =
+                                    vec![(ContainerLogLevel::Error, msg.clone())];
+                                self.container_logs_text = msg;
                             }
                         }
                     }
@@ -1025,7 +1096,11 @@ impl VmStudioApp {
         }
         if self.last_activity_poll.elapsed() >= Duration::from_millis(1200) {
             self.last_activity_poll = Instant::now();
-            self.recent_activity = backend::load_recent_activity(&self.caps.data_dir, 25);
+            let stamp = backend::activity_file_stamp(&self.caps.data_dir);
+            if stamp != self.last_activity_stamp {
+                self.last_activity_stamp = stamp;
+                self.recent_activity = backend::load_recent_activity(&self.caps.data_dir, 25);
+            }
         }
     }
 
@@ -1902,15 +1977,25 @@ impl VmStudioApp {
                                                                         .color(p.fg),
                                                                 );
                                                                 if vm.agent_control_enabled {
+                                                                    let badge_fg = if self.store.dark_mode {
+                                                                        Color32::from_rgb(0xe8, 0xc8, 0xff)
+                                                                    } else {
+                                                                        Color32::from_rgb(0x6b, 0x21, 0xa8)
+                                                                    };
+                                                                    let badge_bg = if self.store.dark_mode {
+                                                                        Color32::from_rgba_unmultiplied(
+                                                                            0xaf, 0x52, 0xde, 68,
+                                                                        )
+                                                                    } else {
+                                                                        Color32::from_rgba_unmultiplied(
+                                                                            0x93, 0x33, 0xea, 28,
+                                                                        )
+                                                                    };
                                                                     theme::pill_badge(
                                                                         ui,
                                                                         "Agent Control",
-                                                                        Color32::from_rgb(
-                                                                            0xe8, 0xc8, 0xff,
-                                                                        ),
-                                                                        Color32::from_rgba_unmultiplied(
-                                                                            0xaf, 0x52, 0xde, 68,
-                                                                        ),
+                                                                        badge_fg,
+                                                                        badge_bg,
                                                                     );
                                                                 }
                                                             });
@@ -2610,8 +2695,8 @@ impl VmStudioApp {
                                 });
                             });
                         } else {
-                            // Non-blocking background framebuffer capture
-                            let meta = backend::load_runtime_meta(&self.caps.data_dir, &vm.id);
+                            // Non-blocking background framebuffer capture (hash-deduplicated)
+                            let meta = self.tracker.meta(&vm.id).cloned();
                             if !self.vm_show_logs_tab
                                 && !self.screen_capture_in_flight
                                 && self.last_screen_refresh.elapsed() >= Duration::from_millis(650)
@@ -2620,9 +2705,11 @@ impl VmStudioApp {
                                 self.screen_capture_in_flight = true;
                                 let caps = self.caps.clone();
                                 let cap_id = vm.id.clone();
+                                let prev_hash = self.vm_screen_hash;
                                 self.spawn_bg(ctx, move |tx| {
-                                    let result =
-                                        backend::capture_vm_screenshot_rgba(&caps, &cap_id);
+                                    let result = backend::capture_vm_screenshot_rgba_if_changed(
+                                        &caps, &cap_id, prev_hash,
+                                    );
                                     let _ = tx.send(BgEvent::VmScreenCaptured {
                                         vm_id: cap_id,
                                         result,
@@ -2753,14 +2840,10 @@ impl VmStudioApp {
                                     .id_salt("vm_console_log_scroll")
                                     .max_height(screen_h - 46.0)
                                     .show(ui, |ui| {
-                                        let serial_tail = backend::console_read_tail(
-                                            &self.caps.data_dir,
-                                            &vm.id,
-                                            4000,
-                                        );
+                                        let serial_tail = self.tracker.console_tail(&vm.id);
                                         if !serial_tail.is_empty() {
                                             ui.label(
-                                                egui::RichText::new(&serial_tail)
+                                                egui::RichText::new(serial_tail)
                                                     .monospace()
                                                     .size(11.5)
                                                     .color(Color32::from_rgb(220, 232, 240)),
@@ -3113,10 +3196,17 @@ impl VmStudioApp {
         };
         let main_w = (ui.available_width() - sidebar_w).max(320.0);
 
-        // Always-on real-time background log polling for the selected container
+        // Always-on real-time background log polling for the selected running container
+        let selected_container_live = self
+            .selected_container_id
+            .as_deref()
+            .and_then(|id| self.containers.iter().find(|c| c.id == id))
+            .map(|c| c.running && !c.paused)
+            .unwrap_or(false);
         if self.containers_sidebar_open
+            && selected_container_live
             && !self.container_logs_in_flight
-            && self.last_container_logs_refresh.elapsed() >= Duration::from_secs(1)
+            && self.last_container_logs_refresh.elapsed() >= Duration::from_millis(1200)
         {
             if let Some(sel_id) = self.selected_container_id.clone() {
                 self.fetch_container_logs(ctx, sel_id);
@@ -3192,6 +3282,7 @@ impl VmStudioApp {
                                     self.containers.clear();
                                     self.selected_container_id = None;
                                     self.container_logs_text.clear();
+                                    self.container_log_lines.clear();
                                     self.containers_error = None;
                                     self.containers_refresh_in_flight = false;
                                     self.refresh_containers(ctx);
@@ -3655,46 +3746,49 @@ impl VmStudioApp {
                                                     .id_salt("containers_log_scroll")
                                                     .stick_to_bottom(true)
                                                     .auto_shrink([false, false])
-                                                    .show(ui, |ui| {
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        if self
-                                                            .container_logs_text
-                                                            .trim()
-                                                            .is_empty()
-                                                        {
-                                                            ui.label(
-                                                                egui::RichText::new(
-                                                                    "No log output yet.",
-                                                                )
-                                                                .monospace()
-                                                                .size(11.5)
-                                                                .color(p.fg_tertiary),
-                                                            );
-                                                        } else {
-                                                            for line in
-                                                                self.container_logs_text.lines()
-                                                            {
-                                                                let lower = line.to_lowercase();
-                                                                let col = if lower.contains("error")
-                                                                    || lower.contains("fatal")
-                                                                    || lower.contains("panic")
-                                                                    || lower.contains("[emerg]")
-                                                                {
-                                                                    p.red
-                                                                } else if lower.contains("warn") {
-                                                                    p.orange
-                                                                } else {
-                                                                    p.fg
-                                                                };
+                                                    .show_rows(
+                                                        ui,
+                                                        16.0,
+                                                        self.container_log_lines.len().max(1),
+                                                        |ui, row_range| {
+                                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                                            if self.container_log_lines.is_empty() {
                                                                 ui.label(
-                                                                    egui::RichText::new(line)
-                                                                        .monospace()
-                                                                        .size(11.5)
-                                                                        .color(col),
+                                                                    egui::RichText::new(
+                                                                        "No log output yet.",
+                                                                    )
+                                                                    .monospace()
+                                                                    .size(11.5)
+                                                                    .color(p.fg_tertiary),
                                                                 );
+                                                            } else {
+                                                                for idx in row_range {
+                                                                    if let Some((level, line)) =
+                                                                        self.container_log_lines
+                                                                            .get(idx)
+                                                                    {
+                                                                        let col = match level {
+                                                                            ContainerLogLevel::Error => {
+                                                                                p.red
+                                                                            }
+                                                                            ContainerLogLevel::Warn => {
+                                                                                p.orange
+                                                                            }
+                                                                            ContainerLogLevel::Normal => {
+                                                                                p.fg
+                                                                            }
+                                                                        };
+                                                                        ui.label(
+                                                                            egui::RichText::new(line)
+                                                                                .monospace()
+                                                                                .size(11.5)
+                                                                                .color(col),
+                                                                        );
+                                                                    }
+                                                                }
                                                             }
-                                                        }
-                                                    });
+                                                        },
+                                                    );
                                             });
                                     }
                                 } else {
@@ -4829,49 +4923,32 @@ impl VmStudioApp {
                         Vec2::new(side_w, avail.y),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
+                            let inner_w = (side_w - 16.0).max(160.0);
                             egui::Frame::NONE
                                 .fill(p.sidebar_bg)
+                                .stroke(Stroke::new(1.0_f32, p.separator))
                                 .corner_radius(CornerRadius::same(10))
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
-                                    ui.set_width((side_w - 16.0).max(160.0));
+                                    ui.set_width(inner_w);
                                     ui.set_min_height((avail.y - 16.0).max(200.0));
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    let dark_mode = self.store.dark_mode;
                                     for &pane in AppSettingsPane::all() {
                                         let selected = self.app_settings_pane == pane;
-                                        let fill = if selected {
-                                            p.accent_soft
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-                                        let resp = egui::Frame::NONE
-                                            .fill(fill)
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(8, 6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    theme::draw_pane_icon(
-                                                        ui,
-                                                        pane.tint(),
-                                                        pane.glyph(),
-                                                        22.0,
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(pane.title())
-                                                            .size(13.0)
-                                                            .color(if selected {
-                                                                p.fg
-                                                            } else {
-                                                                p.fg_secondary
-                                                            }),
-                                                    );
-                                                    if pane == AppSettingsPane::Containers {
-                                                        theme::beta_badge(ui, p);
-                                                    }
-                                                });
-                                            })
-                                            .response
-                                            .interact(egui::Sense::click());
+                                        let resp = theme::draw_settings_nav_item(
+                                            ui,
+                                            inner_w,
+                                            theme::SettingsNavItem {
+                                                tint: pane.tint(),
+                                                glyph: pane.glyph(),
+                                                title: pane.title(),
+                                                show_beta: pane == AppSettingsPane::Containers,
+                                            },
+                                            selected,
+                                            dark_mode,
+                                            p,
+                                        );
                                         if resp.clicked() {
                                             self.app_settings_pane = pane;
                                             if pane == AppSettingsPane::AiAgents {
@@ -5577,46 +5654,32 @@ impl VmStudioApp {
                         Vec2::new(side_w, avail.y),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
+                            let inner_w = (side_w - 16.0).max(150.0);
                             egui::Frame::NONE
                                 .fill(p.sidebar_bg)
+                                .stroke(Stroke::new(1.0_f32, p.separator))
                                 .corner_radius(CornerRadius::same(10))
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
-                                    ui.set_width((side_w - 16.0).max(150.0));
+                                    ui.set_width(inner_w);
                                     ui.set_min_height((avail.y - 16.0).max(200.0));
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    let dark_mode = self.store.dark_mode;
                                     for &pane in VmSettingsPane::all() {
                                         let selected = self.vm_settings_pane == pane;
-                                        let fill = if selected {
-                                            p.accent_soft
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-                                        let resp = egui::Frame::NONE
-                                            .fill(fill)
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(8, 6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    theme::draw_pane_icon(
-                                                        ui,
-                                                        pane.tint(),
-                                                        pane.glyph(),
-                                                        22.0,
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(pane.title())
-                                                            .size(13.0)
-                                                            .color(if selected {
-                                                                p.fg
-                                                            } else {
-                                                                p.fg_secondary
-                                                            }),
-                                                    );
-                                                });
-                                            })
-                                            .response
-                                            .interact(egui::Sense::click());
+                                        let resp = theme::draw_settings_nav_item(
+                                            ui,
+                                            inner_w,
+                                            theme::SettingsNavItem {
+                                                tint: pane.tint(),
+                                                glyph: pane.glyph(),
+                                                title: pane.title(),
+                                                show_beta: false,
+                                            },
+                                            selected,
+                                            dark_mode,
+                                            p,
+                                        );
                                         if resp.clicked() {
                                             self.vm_settings_pane = pane;
                                         }
@@ -7114,7 +7177,14 @@ impl eframe::App for VmStudioApp {
         self.poll_external_changes();
         self.tracker.sync(&self.store.vms);
 
-        let p = theme::apply_theme(ctx, self.store.dark_mode);
+        let p = if self.applied_dark_mode != Some(self.store.dark_mode) {
+            let palette = theme::apply_theme(ctx, self.store.dark_mode);
+            self.applied_dark_mode = Some(self.store.dark_mode);
+            self.cached_palette = palette;
+            palette
+        } else {
+            self.cached_palette
+        };
 
         self.draw_headerbar(ctx, p);
         self.draw_footer(ctx, p);
@@ -7133,6 +7203,15 @@ impl eframe::App for VmStudioApp {
         self.draw_new_vm_modal(ctx, p);
         self.draw_auxiliary_modals(ctx, p);
 
+        let viewing_live_container = self.section == MainSection::Containers
+            && self.containers_sidebar_open
+            && self
+                .selected_container_id
+                .as_deref()
+                .and_then(|id| self.containers.iter().find(|c| c.id == id))
+                .map(|c| c.running && !c.paused)
+                .unwrap_or(false);
+
         if self
             .store
             .vms
@@ -7140,9 +7219,7 @@ impl eframe::App for VmStudioApp {
             .any(|v| self.tracker.phase(&v.id).is_active())
             || self.busy_status.is_some()
             || !self.running_script_ids.is_empty()
-            || (self.section == MainSection::Containers
-                && self.containers_sidebar_open
-                && self.selected_container_id.is_some())
+            || viewing_live_container
         {
             ctx.request_repaint_after(Duration::from_millis(500));
         }

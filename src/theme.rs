@@ -51,23 +51,23 @@ impl Palette {
 
     pub fn light() -> Self {
         Self {
-            window_bg: Color32::from_rgb(246, 246, 248),
-            sidebar_bg: Color32::from_rgb(237, 237, 240),
+            window_bg: Color32::from_rgb(245, 246, 248),
+            sidebar_bg: Color32::from_rgb(235, 237, 242),
             card_bg: Color32::from_rgb(255, 255, 255),
-            card_hover: Color32::from_rgb(242, 242, 245),
-            view_bg: Color32::from_rgb(250, 250, 252),
-            border: Color32::from_rgba_unmultiplied(0, 0, 0, 31),
-            separator: Color32::from_rgba_unmultiplied(0, 0, 0, 22),
-            fg: Color32::from_rgb(28, 28, 30),
-            fg_secondary: Color32::from_rgb(102, 102, 110),
-            fg_tertiary: Color32::from_rgba_unmultiplied(28, 28, 30, 88),
-            accent: Color32::from_rgb(0, 122, 255),
-            accent_soft: Color32::from_rgba_unmultiplied(0, 122, 255, 36),
-            green: Color32::from_rgb(52, 199, 89),
-            orange: Color32::from_rgb(255, 149, 0),
-            indigo: Color32::from_rgb(88, 86, 214),
-            red: Color32::from_rgb(224, 49, 49),
-            capsule_fill: Color32::from_rgba_unmultiplied(0, 0, 0, 14),
+            card_hover: Color32::from_rgb(239, 242, 247),
+            view_bg: Color32::from_rgb(248, 249, 251),
+            border: Color32::from_rgba_unmultiplied(15, 23, 42, 36),
+            separator: Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+            fg: Color32::from_rgb(17, 24, 39),
+            fg_secondary: Color32::from_rgb(75, 85, 99),
+            fg_tertiary: Color32::from_rgb(120, 130, 145),
+            accent: Color32::from_rgb(10, 108, 240),
+            accent_soft: Color32::from_rgb(224, 238, 255),
+            green: Color32::from_rgb(22, 163, 74),
+            orange: Color32::from_rgb(217, 119, 6),
+            indigo: Color32::from_rgb(79, 70, 229),
+            red: Color32::from_rgb(220, 38, 38),
+            capsule_fill: Color32::from_rgba_unmultiplied(15, 23, 42, 16),
         }
     }
 }
@@ -182,7 +182,7 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> Palette {
     style.visuals.widgets.noninteractive.bg_fill = p.card_bg;
     style.visuals.widgets.noninteractive.weak_bg_fill = p.card_bg;
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
-    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.fg_secondary);
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.fg);
     style.visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
     style.visuals.widgets.inactive.bg_fill = p.card_hover;
@@ -197,10 +197,12 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> Palette {
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.fg);
     style.visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-    style.visuals.widgets.active.bg_fill = p.accent;
-    style.visuals.widgets.active.weak_bg_fill = p.accent;
+    // Note: egui's `RichText::strong()` reads `widgets.active.fg_stroke.color`,
+    // so this MUST stay `p.fg` (dark in light theme, bright in dark theme).
+    style.visuals.widgets.active.bg_fill = p.accent_soft;
+    style.visuals.widgets.active.weak_bg_fill = p.accent_soft;
     style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
-    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.fg);
     style.visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
     style.visuals.selection.bg_fill = p.accent_soft;
@@ -238,8 +240,17 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) -> Palette {
 /// Draws a settings pane icon: rounded square with vertical tint gradient and white glyph.
 pub fn draw_pane_icon(ui: &mut Ui, tint: PaneTint, glyph: &str, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    paint_pane_icon(ui.painter(), rect, tint, glyph, size);
+}
+
+fn paint_pane_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    tint: PaneTint,
+    glyph: &str,
+    size: f32,
+) {
     let (top, bot) = tint.colors();
-    let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(6), bot);
     let top_half = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.center().y + 1.0));
     painter.rect_filled(top_half, CornerRadius::same(6), top);
@@ -250,6 +261,107 @@ pub fn draw_pane_icon(ui: &mut Ui, tint: PaneTint, glyph: &str, size: f32) {
         FontId::new(size * 0.52, FontFamily::Proportional),
         Color32::WHITE,
     );
+}
+
+pub struct SettingsNavItem<'a> {
+    pub tint: PaneTint,
+    pub glyph: &'a str,
+    pub title: &'a str,
+    pub show_beta: bool,
+}
+
+/// Draws a single navigation row in a Settings sidebar (App Settings / VM Settings).
+/// Supports crisp selection styling, hover feedback, left accent bar, and pointer cursor.
+pub fn draw_settings_nav_item(
+    ui: &mut Ui,
+    width: f32,
+    item: SettingsNavItem<'_>,
+    selected: bool,
+    dark_mode: bool,
+    p: Palette,
+) -> egui::Response {
+    let row_h = 36.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), egui::Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let painter = ui.painter();
+    if selected {
+        let fill = if dark_mode { p.card_hover } else { p.card_bg };
+        let border = if dark_mode {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 34)
+        };
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 3.0, rect.center().y - 9.0),
+            Vec2::new(3.0, 18.0),
+        );
+        painter.rect_filled(bar_rect, CornerRadius::same(2), p.accent);
+    } else if hovered {
+        let hover_fill = if dark_mode {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 14)
+        };
+        painter.rect_filled(rect, CornerRadius::same(8), hover_fill);
+    }
+
+    let icon_size = 22.0;
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 11.0, rect.center().y - icon_size * 0.5),
+        Vec2::splat(icon_size),
+    );
+    paint_pane_icon(painter, icon_rect, item.tint, item.glyph, icon_size);
+
+    let text_color = if selected || hovered {
+        p.fg
+    } else {
+        p.fg_secondary
+    };
+    let text_x = icon_rect.right() + 9.0;
+    let galley = painter.layout_no_wrap(
+        item.title.to_string(),
+        FontId::new(13.0, FontFamily::Proportional),
+        text_color,
+    );
+    let text_pos = Pos2::new(text_x, rect.center().y - galley.size().y * 0.5);
+    let text_end_x = text_x + galley.size().x;
+    painter.galley(text_pos, galley, text_color);
+
+    if item.show_beta {
+        let b_galley = painter.layout_no_wrap(
+            "Beta".to_string(),
+            FontId::new(10.0, FontFamily::Proportional),
+            p.fg_secondary,
+        );
+        let b_size = Vec2::new(b_galley.size().x + 12.0, (b_galley.size().y + 4.0).max(17.0));
+        let b_rect = Rect::from_min_size(
+            Pos2::new(text_end_x + 7.0, rect.center().y - b_size.y * 0.5),
+            b_size,
+        );
+        let b_bg = Color32::from_rgba_unmultiplied(p.fg.r(), p.fg.g(), p.fg.b(), 22);
+        painter.rect_filled(b_rect, CornerRadius::same((b_size.y * 0.5) as u8), b_bg);
+        painter.galley(
+            Pos2::new(
+                b_rect.center().x - b_galley.size().x * 0.5,
+                b_rect.center().y - b_galley.size().y * 0.5,
+            ),
+            b_galley,
+            p.fg_secondary,
+        );
+    }
+
+    resp
 }
 
 /// Draws a Guest OS badge in Linux orange or Windows blue, with a status dot on the bottom-right.
