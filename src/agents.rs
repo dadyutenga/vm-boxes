@@ -1951,9 +1951,42 @@ pub fn maybe_run_cli(args: &[String]) -> Option<i32> {
                  take-snapshot <vm> <name>            Create a qcow2/QMP snapshot\n  \
                  revert-snapshot <vm> <name>          Revert a VM to a snapshot\n  \
                  check                                Check KVM, QEMU, Docker/Podman, and MCP readiness\n  \
+                 logs [N]                             Print the last N (default 100) application log lines\n  \
+                 export-diagnostics                   Write a timestamped diagnostics report bundle\n  \
                  --screenshot <file.png>              Launch GUI, render 120 frames, save PNG and exit"
             );
             Some(0)
+        }
+        "logs" => {
+            let limit = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 5000);
+            let path = backend::app_log_path(&caps.data_dir);
+            println!("Log file: {}", path.display());
+            let lines = backend::read_app_log_tail(&caps.data_dir, limit);
+            if lines.is_empty() {
+                println!("(no log entries yet)");
+            } else {
+                for line in lines {
+                    println!("{}", line);
+                }
+            }
+            Some(0)
+        }
+        "export-diagnostics" => {
+            let store = backend::load_library(&caps);
+            match backend::export_diagnostics_bundle(&caps, &store) {
+                Ok(p) => {
+                    println!("Saved diagnostics bundle: {}", p.display());
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    Some(1)
+                }
+            }
         }
         "check" => {
             let store = backend::load_library(&caps);

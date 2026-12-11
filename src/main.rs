@@ -27,6 +27,27 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn main() -> eframe::Result<()> {
+    let data_dir = backend::default_data_dir();
+    let panic_data_dir = data_dir.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("unknown panic payload");
+        backend::append_app_log(
+            &panic_data_dir,
+            "PANIC",
+            "runtime",
+            &format!("{} (at {})", payload, loc),
+        );
+    }));
+
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
 
     // Handle CLI & MCP server commands (`mcp`, `list`, `create`, `start`, `stop`, `exec`, `check`, ...)

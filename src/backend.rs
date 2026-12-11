@@ -346,6 +346,122 @@ pub fn load_recent_activity(data_dir: &Path, limit: usize) -> Vec<AgentActivityE
     items
 }
 
+pub fn default_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("vm-studio")
+}
+
+pub fn app_logs_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
+pub fn app_log_path(data_dir: &Path) -> PathBuf {
+    app_logs_dir(data_dir).join("vm-studio.log")
+}
+
+pub fn app_log_stamp(data_dir: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(app_log_path(data_dir)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// Appends a structured diagnostic log entry to `<data_dir>/logs/vm-studio.log` with automatic
+/// 5 MiB rotation so long-running real-world sessions never exhaust disk space.
+pub fn append_app_log(data_dir: &Path, level: &str, scope: &str, message: &str) {
+    let dir = app_logs_dir(data_dir);
+    let _ = fs::create_dir_all(&dir);
+    let path = app_log_path(data_dir);
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= 5 * 1024 * 1024 {
+            let rotated = dir.join("vm-studio.log.1");
+            let _ = fs::rename(&path, &rotated);
+        }
+    }
+    let ts = Utc::now().format("%Y-%m-%d %H:%M:%S");
+    let clean_msg = message.replace(['\r', '\n'], " ");
+    let line = format!("[{}] [{}] [{}] {}", ts, level, scope, clean_msg);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{}", line);
+    }
+    if level == "ERROR" || level == "WARN" || level == "PANIC" {
+        eprintln!("{}", line);
+    }
+}
+
+pub fn read_app_log_tail(data_dir: &Path, max_lines: usize) -> Vec<String> {
+    let Some(bytes) = read_file_tail_bytes(&app_log_path(data_dir), 256 * 1024) else {
+        return Vec::new();
+    };
+    let raw = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = raw
+        .lines()
+        .rev()
+        .take(max_lines)
+        .map(|s| s.to_string())
+        .collect();
+    lines.reverse();
+    lines
+}
+
+pub fn clear_app_log(data_dir: &Path) -> Result<(), String> {
+    let path = app_log_path(data_dir);
+    if path.exists() {
+        fs::write(&path, "").map_err(|e| format!("Failed clearing log file: {}", e))?;
+    }
+    append_app_log(data_dir, "INFO", "logs", "Log file cleared by user.");
+    Ok(())
+}
+
+/// Exports a single timestamped diagnostics report (host capabilities, VMs, and recent app logs).
+pub fn export_diagnostics_bundle(
+    caps: &HostCapabilities,
+    store: &LibraryStore,
+) -> Result<PathBuf, String> {
+    let dir = app_logs_dir(&caps.data_dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ts = Utc::now().format("%Y%m%d-%H%M%S");
+    let out_path = dir.join(format!("vm-studio-diagnostics-{}.txt", ts));
+
+    let mut report = String::new();
+    report.push_str("=== VM Studio Diagnostics Report ===\n");
+    report.push_str(&format!("Generated: {}\n", Utc::now().to_rfc3339()));
+    report.push_str(&format!("Version:   {}\n", env!("CARGO_PKG_VERSION")));
+    report.push_str(&format!("Exe:       {}\n", caps.exe_path.display()));
+    if let Ok(ai) = std::env::var("APPIMAGE") {
+        report.push_str(&format!("AppImage:  {}\n", ai));
+    }
+    report.push_str(&format!("Data dir:  {}\n", caps.data_dir.display()));
+    report.push_str(&format!(
+        "Host:      {} CPUs, {} MB RAM free / {} MB total, KVM={}\n",
+        caps.host_cpus, caps.host_ram_avail_mb, caps.host_ram_total_mb, caps.kvm_available
+    ));
+    report.push_str(&format!(
+        "Binaries:  qemu={:?}, qemu-img={:?}, docker={:?}, podman={:?}\n",
+        caps.qemu_path, caps.qemu_img_path, caps.docker_path, caps.podman_path
+    ));
+    report.push_str(&format!(
+        "Library:   {} VMs, {} Remote Computers, {} Hub Scripts\n\n",
+        store.vms.len(),
+        store.remote_computers.len(),
+        store.scripts.len()
+    ));
+
+    report.push_str("--- Recent App Logs (last 500 lines) ---\n");
+    for line in read_app_log_tail(&caps.data_dir, 500) {
+        report.push_str(&line);
+        report.push('\n');
+    }
+
+    fs::write(&out_path, report).map_err(|e| format!("Failed writing diagnostics: {}", e))?;
+    append_app_log(
+        &caps.data_dir,
+        "INFO",
+        "logs",
+        &format!("Exported diagnostics bundle to {}", out_path.display()),
+    );
+    Ok(out_path)
+}
+
 pub fn next_free_ssh_port(vms: &[VmConfig]) -> u16 {
     let mut used = HashSet::new();
     for v in vms {

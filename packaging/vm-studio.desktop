@@ -3,6 +3,7 @@ Type=Application
 Name=VM Studio
 Comment=Desktop virtualization, containers, Hub scripts, remote SSH, and MCP AI agent control
 Exec=vm-studio
+Icon=vm-studio
 Terminal=false
 Categories=System;Emulator;Development;
 Keywords=vm;qemu;kvm;virtualization;docker;podman;mcp;

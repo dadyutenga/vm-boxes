@@ -23,6 +23,7 @@ enum AppSettingsPane {
     Locations,
     BaseOs,
     AiAgents,
+    Logs,
     About,
 }
 
@@ -34,6 +35,7 @@ impl AppSettingsPane {
             AppSettingsPane::Locations,
             AppSettingsPane::BaseOs,
             AppSettingsPane::AiAgents,
+            AppSettingsPane::Logs,
             AppSettingsPane::About,
         ]
     }
@@ -45,6 +47,7 @@ impl AppSettingsPane {
             AppSettingsPane::Locations => "Locations",
             AppSettingsPane::BaseOs => "Base OS",
             AppSettingsPane::AiAgents => "AI Agents",
+            AppSettingsPane::Logs => "App Logs",
             AppSettingsPane::About => "About",
         }
     }
@@ -56,6 +59,7 @@ impl AppSettingsPane {
             AppSettingsPane::Locations => PaneTint::Indigo,
             AppSettingsPane::BaseOs => PaneTint::Teal,
             AppSettingsPane::AiAgents => PaneTint::Purple,
+            AppSettingsPane::Logs => PaneTint::Teal,
             AppSettingsPane::About => PaneTint::Gray,
         }
     }
@@ -67,9 +71,18 @@ impl AppSettingsPane {
             AppSettingsPane::Locations => "F",
             AppSettingsPane::BaseOs => "OS",
             AppSettingsPane::AiAgents => "AI",
+            AppSettingsPane::Logs => "LG",
             AppSettingsPane::About => "i",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppLogFilter {
+    All,
+    Errors,
+    Warnings,
+    Info,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,12 +467,15 @@ pub struct VmStudioApp {
     hub_editing: bool,
     selected_script_id: Option<String>,
 
-    // Agents state & discovered ISOs
+    // Agents state, discovered ISOs & app logs
     coding_agents: Vec<CodingAgentEntry>,
     recent_activity: Vec<AgentActivityEvent>,
     last_activity_poll: Instant,
     last_activity_stamp: Option<(SystemTime, u64)>,
     local_isos: Vec<backend::LocalIsoInfo>,
+    app_log_lines: Vec<String>,
+    app_log_stamp: Option<(SystemTime, u64)>,
+    app_log_filter: AppLogFilter,
 
     // Toast feedback
     toast: Option<(String, bool, Instant)>,
@@ -474,7 +490,26 @@ pub struct VmStudioApp {
 impl VmStudioApp {
     pub fn new(screenshot_path: Option<PathBuf>, initial_view: Option<String>) -> Self {
         let caps = backend::detect_host_capabilities();
+        let appimage_tag = std::env::var("APPIMAGE").unwrap_or_else(|_| "native".into());
+        backend::append_app_log(
+            &caps.data_dir,
+            "INFO",
+            "startup",
+            &format!(
+                "VM Studio v{} started (source={}, kvm={}, cpus={}, ram_mb={}, qemu={}, docker={}, podman={})",
+                env!("CARGO_PKG_VERSION"),
+                appimage_tag,
+                caps.kvm_available,
+                caps.host_cpus,
+                caps.host_ram_total_mb,
+                caps.qemu_path.is_some(),
+                caps.docker_path.is_some(),
+                caps.podman_path.is_some(),
+            ),
+        );
         let store = backend::load_library(&caps);
+        let app_log_lines = backend::read_app_log_tail(&caps.data_dir, 400);
+        let app_log_stamp = backend::app_log_stamp(&caps.data_dir);
         let last_library_mtime = backend::library_mtime(&caps.data_dir);
         let selected_vm_id = store.vms.first().map(|v| v.id.clone());
         let selected_script_id = store.scripts.first().map(|s| s.id.clone());
@@ -588,6 +623,9 @@ impl VmStudioApp {
             last_activity_poll: Instant::now(),
             last_activity_stamp,
             local_isos,
+            app_log_lines,
+            app_log_stamp,
+            app_log_filter: AppLogFilter::All,
             toast: None,
             screenshot_path,
             frame_count: 0,
@@ -605,7 +643,14 @@ impl VmStudioApp {
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.toast = Some((msg.into(), is_error, Instant::now()));
+        let msg = msg.into();
+        backend::append_app_log(
+            &self.caps.data_dir,
+            if is_error { "ERROR" } else { "INFO" },
+            "app",
+            &msg,
+        );
+        self.toast = Some((msg, is_error, Instant::now()));
     }
 
     fn open_vm_console(&mut self, vm_id: String) {
@@ -4959,6 +5004,13 @@ impl VmStudioApp {
                                                 self.local_isos = backend::discover_local_isos(
                                                     &self.caps.data_dir,
                                                 );
+                                            } else if pane == AppSettingsPane::Logs {
+                                                self.app_log_lines = backend::read_app_log_tail(
+                                                    &self.caps.data_dir,
+                                                    400,
+                                                );
+                                                self.app_log_stamp =
+                                                    backend::app_log_stamp(&self.caps.data_dir);
                                             }
                                         }
                                     }
@@ -4992,6 +5044,9 @@ impl VmStudioApp {
                                         }
                                         AppSettingsPane::AiAgents => {
                                             self.draw_settings_agents_pane(ui, p)
+                                        }
+                                        AppSettingsPane::Logs => {
+                                            self.draw_settings_logs_pane(ctx, ui, p)
                                         }
                                         AppSettingsPane::About => {
                                             self.draw_settings_about_pane(ui, p)
@@ -5589,6 +5644,134 @@ impl VmStudioApp {
                         });
                     }
                 }
+            });
+    }
+
+    fn draw_settings_logs_pane(&mut self, ctx: &egui::Context, ui: &mut Ui, p: Palette) {
+        let cur_stamp = backend::app_log_stamp(&self.caps.data_dir);
+        if cur_stamp != self.app_log_stamp {
+            self.app_log_stamp = cur_stamp;
+            self.app_log_lines = backend::read_app_log_tail(&self.caps.data_dir, 400);
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Application Logs").size(16.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Export Diagnostics").clicked() {
+                    match backend::export_diagnostics_bundle(&self.caps, &self.store) {
+                        Ok(path) => self.set_toast(
+                            format!("Exported diagnostics to {}", path.display()),
+                            false,
+                        ),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                if ui.button("Copy").clicked() {
+                    ctx.copy_text(self.app_log_lines.join("\n"));
+                    self.set_toast("Copied application logs to clipboard.", false);
+                }
+                if ui.button("Clear").clicked() {
+                    match backend::clear_app_log(&self.caps.data_dir) {
+                        Ok(()) => {
+                            self.app_log_lines =
+                                backend::read_app_log_tail(&self.caps.data_dir, 400);
+                            self.app_log_stamp = backend::app_log_stamp(&self.caps.data_dir);
+                        }
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                if ui.button("Refresh").clicked() {
+                    self.app_log_lines = backend::read_app_log_tail(&self.caps.data_dir, 400);
+                    self.app_log_stamp = backend::app_log_stamp(&self.caps.data_dir);
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let log_path = backend::app_log_path(&self.caps.data_dir);
+        ui.label(
+            egui::RichText::new(format!(
+                "Log file: {}  ·  {} lines loaded",
+                log_path.display(),
+                self.app_log_lines.len()
+            ))
+            .monospace()
+            .size(11.0)
+            .color(p.fg_secondary),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            for (filt, label) in [
+                (AppLogFilter::All, "All"),
+                (AppLogFilter::Errors, "Errors & Panics"),
+                (AppLogFilter::Warnings, "Warnings"),
+                (AppLogFilter::Info, "Info"),
+            ] {
+                if ui
+                    .selectable_label(self.app_log_filter == filt, label)
+                    .clicked()
+                {
+                    self.app_log_filter = filt;
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        let filtered: Vec<&String> = self
+            .app_log_lines
+            .iter()
+            .filter(|line| match self.app_log_filter {
+                AppLogFilter::All => true,
+                AppLogFilter::Errors => line.contains("[ERROR]") || line.contains("[PANIC]"),
+                AppLogFilter::Warnings => line.contains("[WARN]"),
+                AppLogFilter::Info => line.contains("[INFO]"),
+            })
+            .collect();
+
+        egui::Frame::NONE
+            .fill(p.view_bg)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(320.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("app_logs_scroll")
+                    .max_height(340.0)
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 16.0, filtered.len().max(1), |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if filtered.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No matching log entries yet.")
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.fg_tertiary),
+                            );
+                        } else {
+                            for idx in row_range {
+                                if let Some(line) = filtered.get(idx) {
+                                    let col = if line.contains("[ERROR]")
+                                        || line.contains("[PANIC]")
+                                    {
+                                        p.red
+                                    } else if line.contains("[WARN]") {
+                                        p.orange
+                                    } else {
+                                        p.fg
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(*line)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(col),
+                                    );
+                                }
+                            }
+                        }
+                    });
             });
     }
 
