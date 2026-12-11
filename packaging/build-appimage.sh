@@ -68,10 +68,12 @@ if [[ -n "$QEMU_MOD_SRC" ]]; then
     done
 fi
 
-# Bundle QEMU firmware, BIOS, VGA BIOS, EFI ROMs, and keymaps
-if [[ -d /usr/share/qemu ]]; then
-    cp -a /usr/share/qemu/. "$APPDIR/usr/share/qemu/"
-fi
+# Bundle QEMU firmware, SeaBIOS, SeaVGABIOS, iPXE EFI/PXE ROMs, and keymaps (dereferencing symlinks)
+for fw_dir in /usr/share/qemu /usr/share/seabios /usr/share/seavgabios /usr/share/ipxe/qemu; do
+    if [[ -d "$fw_dir" ]]; then
+        cp -rL "$fw_dir"/. "$APPDIR/usr/share/qemu/" 2>/dev/null || true
+    fi
+done
 
 # Bundle UEFI OVMF firmware pair
 for pair in \

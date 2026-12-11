@@ -104,7 +104,15 @@ pub fn detect_host_capabilities() -> HostCapabilities {
     let _ = fs::create_dir_all(data_dir.join("runtime"));
     let _ = fs::create_dir_all(data_dir.join("shared"));
 
-    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vm-studio"));
+    // When running from an AppImage, use the permanent $APPIMAGE path instead of the
+    // ephemeral /tmp/.mount_* path so MCP agent registrations survive restarts.
+    let exe_path = std::env::var("APPIMAGE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vm-studio"))
+        });
 
     HostCapabilities {
         qemu_path,
